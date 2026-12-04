@@ -1,7 +1,7 @@
 """Modèle physique de caméra fixe regardant un plan (plan d'eau / quais).
 
-Repère "sol" : X = est, Y = nord, Z = altitude (mètres). Il est fourni par l'image
-satellite (voir sat.py). Repère caméra : convention OpenCV (x droite, y bas, z avant).
+Repère "sol" : X = est, Y = nord, Z = altitude (mètres). Il est fourni par la couche
+de référence (voir layer.py). Repère caméra : convention OpenCV (x droite, y bas, z avant).
 
 Paramètres (tous "tangibles") :
     f          focale en pixels (fx = fy)
@@ -28,6 +28,17 @@ PARAM_NAMES = ["f", "cx", "cy", "Xc", "Yc", "Zc", "yaw", "pitch", "roll",
 _R_BASE = np.array([[1., 0., 0.],
                     [0., 0., 1.],
                     [0., -1., 0.]])
+
+# cv2.undistortPoints s'arrête par défaut après 5 itérations : avec une forte distorsion
+# l'inversion n'a pas convergé aux bords de l'image (dizaines de pixels d'erreur).
+_UNDIST_CRIT = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 100, 1e-10)
+
+
+def _undistort_points(uv, K, dist):
+    """Pixels (N,1,2) -> coordonnées normalisées sans distorsion, itéré jusqu'à convergence."""
+    if hasattr(cv2, "undistortPointsIter"):                                  # OpenCV 4
+        return cv2.undistortPointsIter(uv, K, dist, None, None, _UNDIST_CRIT)
+    return cv2.undistortPoints(uv, K, dist, None, None, None, _UNDIST_CRIT)  # OpenCV >= 5
 
 
 def rot_x(a):
@@ -129,17 +140,34 @@ class CameraModel:
         P = np.column_stack([XY, z])
         return self.project(P)
 
+    def normalized(self, uv):
+        """Pixels (N,2) -> coordonnées normalisées sans distorsion (N,2) + masque 'valide'.
+        Un pixel est invalide quand le modèle de distorsion ne peut pas l'atteindre (au-delà
+        du repli) : on le détecte en re-déformant le résultat et en comparant au pixel donné."""
+        uv = np.asarray(uv, float).reshape(-1, 2)
+        if len(uv) == 0:
+            return np.zeros((0, 2)), np.zeros(0, bool)
+        xn = _undistort_points(uv.reshape(-1, 1, 2), self.K(), self.dist()).reshape(-1, 2)
+        x, y = xn[:, 0], xn[:, 1]
+        with np.errstate(over="ignore", invalid="ignore"):
+            r2 = x * x + y * y
+            rad = 1 + r2 * (self.k1 + r2 * (self.k2 + r2 * self.k3))
+            xd = x * rad + 2 * self.p1 * x * y + self.p2 * (r2 + 2 * x * x)
+            yd = y * rad + self.p1 * (r2 + 2 * y * y) + 2 * self.p2 * x * y
+            err = np.hypot(xd * self.f + self.cx - uv[:, 0], yd * self.f + self.cy - uv[:, 1])
+            ok = np.isfinite(err) & (err < 0.5) & (np.sqrt(r2) < self.fold_radius())
+        return xn, ok
+
     def image_to_ground(self, uv, z_plane=0.0):
         """Pixels (N,2) -> intersection du rayon avec le plan Z = z_plane. (N,3) + masque valide."""
-        uv = np.asarray(uv, float).reshape(-1, 1, 2)
-        xn = cv2.undistortPoints(uv, self.K(), self.dist()).reshape(-1, 2)
+        xn, ok = self.normalized(uv)
         d_cam = np.column_stack([xn, np.ones(len(xn))])
         d_world = (self.R_c2w() @ d_cam.T).T
         C = self.C()
         z_plane = np.broadcast_to(np.asarray(z_plane, float), (len(xn),))
         with np.errstate(divide="ignore", invalid="ignore"):
             t = (z_plane - C[2]) / d_world[:, 2]
-        valid = np.isfinite(t) & (t > 0)
+        valid = ok & np.isfinite(t) & (t > 0)
         P = C + t[:, None] * d_world
         return P, valid
 
@@ -152,10 +180,10 @@ class CameraModel:
     def horizon_residual_px(self, uv):
         """Pour des pixels pointés sur la ligne d'horizon : élévation du rayon au-dessus de
         l'horizon marin, convertie en pixels (0 si le modèle est cohérent)."""
-        uv = np.asarray(uv, float).reshape(-1, 1, 2)
+        uv = np.asarray(uv, float).reshape(-1, 2)
         if len(uv) == 0:
             return np.zeros(0)
-        xn = cv2.undistortPoints(uv, self.K(), self.dist()).reshape(-1, 2)
+        xn, _ = self.normalized(uv)
         d = (self.R_c2w() @ np.column_stack([xn, np.ones(len(xn))]).T).T
         elev = np.arcsin(np.clip(d[:, 2] / np.linalg.norm(d, axis=1), -1, 1))
         return (elev + self.horizon_dip()) * self.f

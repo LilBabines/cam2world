@@ -1,13 +1,44 @@
-# cam2world — recaler une caméra fixe sur une image satellite
+# cam2world — projeter une caméra fixe dans le monde réel
 
-Modèle physique (focale, position, hauteur, cap, tangage, roulis, distorsion) estimé à partir
-de paires de points (pixel caméra ↔ pixel satellite), sous l'hypothèse d'une scène plane
-(plan d'eau / quais). Tout le calcul géométrique passe par OpenCV.
+Une caméra fixe voit la scène en perspective. cam2world estime son modèle physique (focale,
+position, hauteur, cap, tangage, roulis, distorsion) pour **projeter chaque pixel dans le monde
+réel, vu de dessus**, sur n'importe quelle couche géoréférencée : image satellite ou aérienne
+haute résolution, orthophoto drone, carte marine, export de tuiles... Le modèle est estimé à
+partir de paires de points (pixel caméra ↔ pixel de la couche de référence). Tout le calcul
+géométrique passe par OpenCV.
+
+**Hypothèse de plan.** Un pixel caméra est projeté sur un plan horizontal d'altitude
+`--plane-z` (plan d'eau, quais). Ce qui dépasse du plan (relief, mâts, toits) est projeté trop
+loin : cam2world convient à ce qui est à la surface de l'eau ou au sol plat, pas au relief.
 
 ## Installation
-    pip install numpy scipy opencv-python-headless matplotlib pillow
+    pip install -e .                     # installe la commande `cam2world` et ses dépendances
     sudo apt install python3-tk          # tkinter pour l'interface de pointage
-    pip install rasterio pyproj      # optionnel mais recommandé : GeoTIFF géoréférencé
+
+Sans installation, `python -m cam2world ...` marche depuis la racine du dépôt (dépendances :
+numpy scipy opencv-python-headless matplotlib pillow rasterio pyproj). Tests : `pip install
+pytest && pytest`. Le dépôt contient un exemple : `img.jpg` (caméra) et `sat.tif` (couche).
+
+## Couche de référence (`--layer`)
+N'importe quel raster géoréférencé lisible par GDAL/rasterio : GeoTIFF, JPEG2000, VRT, PNG ou
+JPEG + fichier monde... en RVB, une bande (ombrage de MNT) ou palette (carte scannée).
+
+- **Repère sol** : toujours en mètres, X = est, Y = nord. Une couche en UTM garde son CRS ;
+  toute autre projection (degrés, Web Mercator, Lambert, pieds...) est ramenée à la zone UTM
+  locale, où les distances sont justes à mieux que 0,1 % près. Le cap (`yaw`) est compté depuis
+  le nord de cette grille UTM, à moins de 3° du nord géographique.
+- **Un modèle, plusieurs couches** : le modèle mémorise son repère sol (`crs_xy_epsg`). Dès
+  qu'une commande reçoit `--model`, la couche est ramenée dans ce repère : un modèle calibré
+  sur une image satellite sert tel quel pour projeter sur une orthophoto drone ou une carte.
+- **Couche non géoréférencée** (PNG/JPG simple) : ajouter `--gsd 0.5` (m/pixel), le repère sol
+  devient local et il n'y a pas de sortie lat/lon.
+- **Pixels** : coordonnées continues, (0, 0) = coin haut-gauche de la couche.
+- La couche est chargée en entier en mémoire : au-delà de quelques centaines de millions de
+  pixels, découpe-la autour de la zone utile avant de pointer (les paires sont enregistrées
+  en pixels de la couche).
+
+`--sat` (ancien nom de `--layer`), `SatImage` (ancien nom de `GeoLayer`) et les fichiers de
+paires écrits avec les clés `sat_px` / `sat_image` restent acceptés.
 
 ## Workflow (une caméra)
 
@@ -15,28 +46,27 @@ de paires de points (pixel caméra ↔ pixel satellite), sous l'hypothèse d'une
    (angles de pontons, pieds de bittes, arêtes de quai au niveau de l'eau ; jamais de mât/toit,
    rien près de l'horizon) :
 
-       python -m cam2world pick --cam cam1.jpg --sat sat.tif --pairs cam1_pairs.json
+       cam2world pick --cam cam1.jpg --layer ref.tif --pairs cam1_pairs.json
 
-   Interface tkinter : clic gauche caméra puis clic gauche sat ; molette = zoom autour du
+   Interface tkinter : clic gauche caméra puis clic gauche couche ; molette = zoom autour du
    curseur ; clic droit maintenu = déplacer ; f ajuste, u annule, s sauve, q sauve et quitte.
    Touche `h` : mode horizon — les clics sur l'image caméra pointent la ligne d'horizon marin
    (5 à 10 points répartis sur toute la largeur). C'est la contrainte la plus forte de toute
    l'image : elle fixe tangage et roulis et empêche focale et hauteur de dériver.
    `--ui mpl` pour l'ancienne interface matplotlib.
 
-   Sat non géoréférencé (PNG/JPG) : ajouter `--gsd 0.5` (m/pixel), le repère sol devient local.
-
 2. Calibrer. Initialisation automatique par homographie + RANSAC, ou depuis ton fichier existant :
 
-       python -m cam2world calib --cam cam1.jpg --sat sat.tif --pairs cam1_pairs.json \
+       cam2world calib --cam cam1.jpg --layer ref.tif --pairs cam1_pairs.json \
               --out cam1.json --loo --compare-dist --fig cam1_residus.png
-       # avec ton JSON :   --init legacy.json   (ajouter --cam-px col,row si pas de GeoTIFF)
+       # avec ton JSON :   --init legacy.json   (ajouter --cam-px col,row si la couche n'a pas de CRS)
        # focale a priori pour l'init auto :  --f0 6500
 
    **A priori (fortement conseillé)** : sur un plan, position, focale et tangage sont couplés ;
    avec peu de points l'optimiseur peut partir vers une solution absurde. Donne ce que tu sais :
 
-       --prior-pos 130,820         # position caméra en pixels sat (col,row), ou lat,lon si GeoTIFF
+       --prior-pos 130,820         # position caméra en pixels de la couche (col,row)
+       --prior-latlon 41.3405,9.2561   # ou en degrés WGS84 ; --prior-xy X,Y en mètres (repère sol)
        --prior-sigma 10            # incertitude (m) sur la position
        --prior-h 40,5              # hauteur a priori et son sigma (m)
        --prior-f 6500,800          # focale a priori (px) si tu en as une idée
@@ -49,24 +79,29 @@ de paires de points (pixel caméra ↔ pixel satellite), sous l'hypothèse d'une
    identifiable sur un plan. `--compare-dist` dit quels coefficients de distorsion
    sont réellement justifiés par la validation leave-one-out.
 
-3. Re-pointer avec assistance (le modèle prédit la position sat de chaque clic caméra) :
+3. Re-pointer avec assistance (le modèle prédit la position sur la couche de chaque clic caméra) :
 
-       python -m cam2world pick ... --model cam1.json
+       cam2world pick ... --model cam1.json
 
 4. Visualiser / utiliser :
 
-       python -m cam2world viz   --cam cam1.jpg --sat sat.tif --pairs cam1_pairs.json --model cam1.json
-       python -m cam2world ortho --cam cam1.jpg --sat sat.tif --model cam1.json --out cam1_ortho.png --max-dist 600
-       python -m cam2world map   --sat sat.tif --model cam1.json --uv 1234,2345 5000,4000
+       cam2world viz   --cam cam1.jpg --layer ref.tif --pairs cam1_pairs.json --model cam1.json
+       cam2world ortho --cam cam1.jpg --layer ref.tif --model cam1.json --out cam1_ortho.tif --max-dist 600
+       cam2world map   --layer ref.tif --model cam1.json --uv 1234,2345 5000,4000
+
+   `ortho` écrit la superposition (`cam1_ortho.tif`) et la photo projetée seule, transparente
+   hors champ (`cam1_ortho_ortho_only.tif`). En `.tif`, ce sont des GeoTIFF dans le CRS de la
+   couche, à glisser dans QGIS ; en `.png` ou `.jpg`, de simples images alignées sur la couche.
+   `--roi col0,row0,col1,row1` limite la zone.
 
 Deuxième caméra : mêmes commandes avec ses propres fichiers.
 
 ## Lire la figure
 Grille verte = grille métrique au sol (pas affiché dans le titre), alignée sur l'axe optique et
-centrée sur la caméra (`--grid-align north` pour est/nord), droite sur le satellite par
+centrée sur la caméra (`--grid-align north` pour est/nord), droite sur la couche par
 construction, projetée dans l'image caméra avec perspective et distorsion. Ligne orange
 pointillée = horizon marin du modèle (courbure terrestre incluse), triangles = horizon pointé :
-s'ils ne coïncident pas, le modèle est faux. Contour orange sur le sat = bords gauche/droit de
+s'ils ne coïncident pas, le modèle est faux. Contour orange sur la couche = bords gauche/droit de
 l'image caméra au sol. Flèches magenta = erreur de reprojection ×10.
 
 ## Quels points pointer
@@ -80,27 +115,27 @@ Une seule focale et une seule distorsion pour tous les sites, une pose par site,
 points dans le même ajustement. C'est ce qui rend les internes identifiables quand chaque site
 ne couvre qu'une partie de l'image.
 
-    python -m cam2world joint --out intrinsics.json --free-intr f,k1 --prior-h 20,10 --cross \
-        --site cam1.jpg sat1.tif cam1_pairs.json 41.3405 9.2561 \
-        --site cam2.jpg sat2.tif cam2_pairs.json \
-        --site cam3.jpg sat3.tif cam3_pairs.json
+    cam2world joint --out intrinsics.json --free-intr f,k1 --prior-h 20,10 --cross \
+        --site cam1.jpg ref1.tif cam1_pairs.json 41.3405 9.2561 \
+        --site cam2.jpg ref2.tif cam2_pairs.json \
+        --site cam3.jpg ref3.tif cam3_pairs.json
 
 ### Calibration ultime : toutes les images de toutes les caméras
 Une caméra fixe qui ne fait que tourner garde la même position d'une date à l'autre. On peut
 donc partager trois niveaux : internes communs à toutes les images, position commune aux images
 d'une même caméra, angles propres à chaque image.
 
-    python -m cam2world joint --out intrinsics.json --free-intr f,k1 --free-group Xc,Yc,Zc \
+    cam2world joint --out intrinsics.json --free-intr f,k1 --free-group Xc,Yc,Zc \
         --horizon-weight 3 --cross \
         --pairs runs/pairs_cam2/*_pairs.json --pairs runs/pairs_cam3/*_pairs.json
 
-`--pairs` accepte les jokers du shell : l'image caméra et le satellite sont lus dans les
+`--pairs` accepte les jokers du shell : l'image caméra et la couche de référence sont lues dans les
 métadonnées écrites par `track`. Si elles manquent ou si les fichiers ont bougé, `--cam-of
 'selection/{stem}.jpg'` reconstruit le chemin des images (`{stem}` = nom du JSON sans `_pairs`)
-et `--sat sat.tif` impose le satellite pour tout le monde. Le regroupement par caméra utilise
+et `--layer ref.tif` impose la couche pour tout le monde. Le regroupement par caméra utilise
 l'image de référence du transport ; à défaut, le **dossier** du fichier de paires
 (`runs/pairs_cam2/` → caméra « pairs_cam2 »), ce qui convient si un dossier = une caméra.
-`--site CAM SAT PAIRS [LAT LON]` reste disponible pour désigner les images une par une.
+`--site CAM COUCHE PAIRS [LAT LON]` reste disponible pour désigner les images une par une.
 
 `--free-group Xc,Yc,Zc` rend la position commune ; `--free-pose` (défaut `yaw,pitch,roll` dès
 qu'un `--free-group` est donné) fixe ce qui reste libre par image. Le regroupement par caméra
@@ -127,8 +162,8 @@ l'erreur reste au niveau de l'ajustement joint, les internes généralisent. Pou
 site ensuite : `calib --set f=...,k1=...` (la commande exacte est imprimée).
 
 Figures : `joint_residus_site0.png`, ... (une par site, comme `calib`) et, si tous les sites
-partagent la même image satellite, `joint_residus_groupe.png` : vue groupée sur le satellite
-seul, une couleur par site, sans grille ni étiquettes, avec l'erreur médiane de chaque site en
+partagent la même couche de référence, `joint_residus_groupe.png` : vue groupée sur la couche
+seule, une couleur par site, sans grille ni étiquettes, avec l'erreur médiane de chaque site en
 légende. `--fig autre.png` change le préfixe, `--fig ""` désactive.
 
 ## Sorties pour QGIS
@@ -141,33 +176,33 @@ un polygone d'emprise au sol de chaque image. La commande `map` affiche aussi la
 ## Séquence d'images : micro-déplacements de la caméra
 Les paires pointées une fois sur une image de référence se transportent sur toutes les autres
 images de la même zone. La transformation image→image est estimée sur les zones fixes (rochers,
-côte) par points d'intérêt + RANSAC ; les points satellite ne changent jamais.
+côte) par points d'intérêt + RANSAC ; les points de la couche de référence ne changent jamais.
 
-    python -m cam2world track --ref cam1_t0.jpg --ref-pairs cam1_pairs.json \
+    cam2world track --ref cam1_t0.jpg --ref-pairs cam1_pairs.json \
         --cam cam1_t1.jpg cam1_t2.jpg cam1_t3.jpg --mode similarity --out-dir pairs/
 
-Écrit `cam1_t1_pairs.json`, ... (mêmes `sat_px`, points caméra et horizon transportés, plus la
+Écrit `cam1_t1_pairs.json`, ... (mêmes `layer_px`, points caméra et horizon transportés, plus la
 transformation utilisée en métadonnée). `--mode translation` si la caméra tremble sans tourner,
 `similarity` (défaut) pour translation + rotation + échelle, `affine`/`homography` pour de plus
 gros déplacements.
 
-Vérification / retouche à la main : ajouter `--edit --sat sat.tif`, ou rouvrir un fichier avec
+Vérification / retouche à la main : ajouter `--edit --layer ref.tif`, ou rouvrir un fichier avec
 `pick`. Dans l'interface, touche `a` = **ajustement en bloc** : glisser translate tous les points
 d'un coup, flèches = 1 px (Maj = 10 px), `[` `]` = rotation ∓0,05° (Maj ×10), `-` `+` = échelle,
-`0` = tout annuler. Les corrections s'appliquent aussi aux points d'horizon.
+`0` = annuler l'ajustement en cours. Les corrections s'appliquent aussi aux points d'horizon.
 Touche `r` (ou bouton « Recalibrer ») : réestime la pose sur les points actuels et met à jour la
 croix cyan « prédit » à droite — utile après avoir corrigé quelques points. Les paramètres
 internes ne bougent jamais. Au démarrage, la pose est déjà celle de l'image en cours, pas celle
 de la référence.
 Hors du mode ajustement, **glisser un point le déplace individuellement** (sur la vue caméra comme sur la
-vue satellite) et le bouton « Tout supprimer » vide les paires et l'horizon.
+vue de la couche) et le bouton « Tout supprimer » vide les paires et l'horizon.
 
 Calibration de chaque image : ajouter `--model cam1.json`. Les internes de ce modèle (f, cx, cy,
 k1..k3, p1, p2) sont **figés** — `track` ne réestime que la pose — et un modèle par image est écrit
 à côté des paires, plus `track_cameras.geojson` et un tableau de dérive (Δcap, Δtangage, Δroulis,
 Δposition) par rapport à la référence :
 
-    python -m cam2world track --ref cam1_t0.jpg --ref-pairs cam1_pairs.json --cam frames/*.jpg \
+    cam2world track --ref cam1_t0.jpg --ref-pairs cam1_pairs.json --cam frames/*.jpg \
         --model cam1.json --out-dir runs/ --edit
 
 `--free` choisit ce qui bouge (défaut `Xc,Yc,Zc,yaw,pitch,roll`) ; pour un support rigide qui ne
@@ -179,8 +214,9 @@ points fixes (quais) avec le z du datum, puis utilise `--plane-z <niveau d'eau>`
 ce qui flotte. Rien à recalibrer.
 
 ## En Python
-    from cam2world import CameraModel, SatImage
-    m = CameraModel.load("cam1.json"); sat = SatImage("sat.tif")
+    from cam2world import CameraModel, GeoLayer
+    m = CameraModel.load("cam1.json")
+    layer = GeoLayer("ref.tif", metric_crs=32632)          # metric_crs = crs_xy_epsg du modèle
     P, ok = m.image_to_ground([[u, v]], z_plane=0.0)      # pixel -> mètres (X, Y, Z)
-    colrow = sat.ground_to_pixel(P[:, :2])                  # -> pixel satellite
-    uv, ok = m.project_xy(sat.pixel_to_ground([[c, r]]))    # satellite -> pixel caméra
+    colrow = layer.ground_to_pixel(P[:, :2])                # -> pixel de la couche
+    uv, ok = m.project_xy(layer.pixel_to_ground([[c, r]]))  # couche -> pixel caméra

@@ -1,12 +1,18 @@
-"""Ligne de commande.
+"""cam2world : projeter une caméra fixe dans le monde réel, vu de dessus.
 
-  python -m cam2world pick   --cam cam1.jpg --sat sat.tif [--gsd 0.5] --pairs cam1_pairs.json [--model cam1.json]
-  python -m cam2world calib  --cam cam1.jpg --sat sat.tif --pairs cam1_pairs.json --out cam1.json
-                           [--init legacy.json | --f0 6500] [--free f,Xc,Yc,Zc,yaw,pitch,roll,k1,k2]
-                           [--loo] [--compare-dist] [--plane-z 0]
-  python -m cam2world viz    --cam cam1.jpg --sat sat.tif --pairs cam1_pairs.json --model cam1.json [--out fig.png]
-  python -m cam2world ortho  --cam cam1.jpg --sat sat.tif --model cam1.json --out ortho.png [--max-dist 800]
-  python -m cam2world map    --sat sat.tif --model cam1.json --uv 1234,2345 3456,4321   (pixels -> sol / lat-lon)
+La couche de référence (--layer) est n'importe quel raster géoréférencé : image satellite ou
+aérienne, orthophoto drone, carte... (--sat, l'ancien nom de l'option, marche toujours).
+
+  cam2world pick   --cam cam1.jpg --layer ref.tif [--gsd 0.5] --pairs cam1_pairs.json [--model cam1.json]
+  cam2world calib  --cam cam1.jpg --layer ref.tif --pairs cam1_pairs.json --out cam1.json
+                   [--init legacy.json | --f0 6500] [--free f,Xc,Yc,Zc,yaw,pitch,roll,k1,k2]
+                   [--loo] [--compare-dist] [--plane-z 0]
+  cam2world viz    --cam cam1.jpg --layer ref.tif --pairs cam1_pairs.json --model cam1.json [--out fig.png]
+  cam2world ortho  --cam cam1.jpg --layer ref.tif --model cam1.json --out ortho.tif [--max-dist 800]
+  cam2world map    --layer ref.tif --model cam1.json --uv 1234,2345 3456,4321   (pixels -> sol / lat-lon)
+  cam2world track, cam2world joint : voir le README
+
+Sans installation : python -m cam2world ... depuis la racine du dépôt.
 """
 from __future__ import annotations
 
@@ -20,21 +26,21 @@ import cv2
 import numpy as np
 
 from .model import CameraModel
-from .sat import SatImage
+from .layer import GeoLayer
 from . import calib, gui, track as trk, timewin as tw
 
 
-def save_model(model, path, sat, extra=None):
+def save_model(model, path, layer, extra=None):
     """Sauve le modèle en ajoutant les coordonnées géographiques de la caméra (lisibles,
     et directement utilisables dans QGIS)."""
     d = model.to_dict()
     d.update(extra or {})
-    if sat.georeferenced:
-        lat, lon = sat.ground_to_latlon(model.Xc, model.Yc)
+    if layer.has_crs:
+        lat, lon = layer.ground_to_latlon(model.Xc, model.Yc)
         d["lat"] = round(lat, 8)
         d["lon"] = round(lon, 8)
-        d["crs_xy"] = str(sat.metric_crs)          # CRS de Xc, Yc (mètres)
-        d["crs_xy_epsg"] = sat.metric_crs.to_epsg()
+        d["crs_xy"] = str(layer.metric_crs)          # CRS de Xc, Yc (mètres)
+        d["crs_xy_epsg"] = layer.metric_crs.to_epsg()
     d["_note"] = ("Xc, Yc en mètres dans crs_xy ; lat/lon en degrés WGS84 (EPSG:4326). "
                   "yaw = cap de l'axe optique en degrés, horaire depuis le nord ; "
                   "pitch < 0 = vers le bas ; Zc = hauteur au-dessus du plan de référence.")
@@ -43,16 +49,16 @@ def save_model(model, path, sat, extra=None):
     return d
 
 
-def save_geojson(path, models, sat, names=None, z_plane=0.0, fov_m=None):
+def save_geojson(path, models, layer, names=None, z_plane=0.0, fov_m=None):
     """GeoJSON WGS84 pour QGIS : un point par caméra (avec ses paramètres en attributs)
     et l'emprise au sol de chaque image en polygone."""
-    if not sat.georeferenced:
-        print("[geojson] image satellite non géoréférencée : pas de sortie GeoJSON")
+    if not layer.has_crs:
+        print("[geojson] couche de référence sans CRS : pas de sortie GeoJSON")
         return
     names = names or [f"site {i}" for i in range(len(models))]
     feats = []
     for m, name in zip(models, names):
-        lat, lon = sat.ground_to_latlon(m.Xc, m.Yc)
+        lat, lon = layer.ground_to_latlon(m.Xc, m.Yc)
         props = dict(name=name, role="camera", f_px=round(m.f, 1), height_m=round(m.Zc, 2),
                      yaw_deg=round(m.yaw, 2), pitch_deg=round(m.pitch, 2), roll_deg=round(m.roll, 2),
                      k1=round(m.k1, 5), k2=round(m.k2, 5), k3=round(m.k3, 5),
@@ -71,7 +77,7 @@ def save_geojson(path, models, sat, names=None, z_plane=0.0, fov_m=None):
         d = np.linalg.norm(P[:, :2] - m.C()[:2], axis=1)
         ok &= d < md
         if ok.sum() > 3:
-            ring = [list(sat.ground_to_latlon(x, y))[::-1] for x, y in P[ok, :2]]
+            ring = [list(layer.ground_to_latlon(x, y))[::-1] for x, y in P[ok, :2]]
             ring.append(ring[0])
             feats.append(dict(type="Feature",
                               properties=dict(name=name, role="emprise", max_dist_m=round(md)),
@@ -90,23 +96,40 @@ def _load_cam(path):
     return img
 
 
-def _load_sat(args):
-    return SatImage(args.sat, gsd=args.gsd)
+def _model_crs(model_path):
+    """Repère sol (EPSG ou WKT) dans lequel un modèle a été calibré, None si inconnu."""
+    if not model_path:
+        return None
+    try:
+        with open(model_path) as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return d.get("crs_xy_epsg") or d.get("crs_xy")
 
 
-def legacy_to_model(legacy_path, sat, w, h, cam_px=None):
+def _load_layer(args, model_path=None, path=None):
+    """Ouvre la couche de référence. Avec un modèle, la couche est ramenée dans le repère sol
+    du modèle : un modèle calibré sur une couche sert tel quel sur une autre."""
+    try:
+        return GeoLayer(path or args.layer, gsd=args.gsd, metric_crs=_model_crs(model_path))
+    except (FileNotFoundError, ValueError) as e:
+        sys.exit(f"Couche de référence : {e}")
+
+
+def legacy_to_model(legacy_path, layer, w, h, cam_px=None):
     """Convertit ton fichier {intrinsics, extrinsics, georeference} en CameraModel.
-    La position vient de lat/lon (GeoTIFF requis) ou de --cam-px col,row sur le satellite."""
+    La position vient de lat/lon (couche géoréférencée requise) ou de --cam-px col,row sur la couche de référence."""
     with open(legacy_path) as fh:
         d = json.load(fh)["parameters"]
     intr, ext, geo = d["intrinsics"], d["extrinsics"], d["georeference"]
     dc = intr.get("dist_coeffs", {})
     if cam_px is not None:
-        X, Y = sat.pixel_to_ground(cam_px)[0]
-    elif sat.georeferenced and "lat" in geo:
-        X, Y = sat.latlon_to_ground(geo["lat"], geo["lon"])
+        X, Y = layer.pixel_to_ground(cam_px)[0]
+    elif layer.has_crs and "lat" in geo:
+        X, Y = layer.latlon_to_ground(geo["lat"], geo["lon"])
     else:
-        sys.exit("Position caméra : image sat non géoréférencée, donnez --cam-px col,row")
+        sys.exit("Position caméra : couche de référence sans CRS, donnez --cam-px col,row")
     f = 0.5 * (intr.get("fx", w) + intr.get("fy", w))
     m = CameraModel(w=w, h=h, f=f, Xc=X, Yc=Y, Zc=ext["camera_height"],
                     yaw=ext.get("yaw_deg", 0.0) + geo.get("north_offset_deg", 0.0),
@@ -116,9 +139,29 @@ def legacy_to_model(legacy_path, sat, w, h, cam_px=None):
     return m
 
 
+def _pair(txt, what):
+    """'a,b' -> (float, float), ou message d'erreur clair."""
+    try:
+        a, b = (float(v) for v in txt.split(","))
+    except ValueError:
+        sys.exit(f"{what} : deux nombres séparés par une virgule attendus, reçu {txt!r}")
+    return a, b
+
+
+def _looks_like_latlon(layer, a, b):
+    """Vrai si (a, b) lu comme (lat, lon) tombe dans l'emprise de la couche de référence."""
+    if not layer.has_crs or not (-90 <= a <= 90 and -180 <= b <= 180):
+        return False
+    try:
+        c, r = layer.ground_to_pixel([layer.latlon_to_ground(a, b)])[0]
+    except Exception:
+        return False
+    return bool(np.isfinite([c, r]).all() and 0 <= c <= layer.w and 0 <= r <= layer.h)
+
+
 def cmd_pick(args):
     cam = _load_cam(args.cam)
-    sat = _load_sat(args)
+    layer = _load_layer(args, args.model)
     pairs, horizon, meta_pick = None, None, None
     if args.pairs and os.path.exists(args.pairs):
         uv, sp, meta_pick = gui.load_pairs(args.pairs)
@@ -128,41 +171,53 @@ def cmd_pick(args):
     kw = dict(pairs=pairs, model=model, z_plane=args.plane_z, horizon=horizon, meta=meta_pick)
     if args.ui == "tk":
         from .gui_tk import TkPairPicker
-        TkPairPicker(cam, sat, args.pairs, **kw)
+        TkPairPicker(cam, layer, args.pairs, **kw)
     else:
-        gui.PairPicker(cam, sat, args.pairs, **kw)
+        gui.PairPicker(cam, layer, args.pairs, **kw)
 
 
 def cmd_calib(args):
     cam = _load_cam(args.cam)
     h, w = cam.shape[:2]
-    sat = _load_sat(args)
-    uv, sat_px, meta = gui.load_pairs(args.pairs)
+    layer = _load_layer(args, None if args.init else args.model_init)
+    uv, layer_px, meta = gui.load_pairs(args.pairs)
     horizon = meta["horizon"] if args.horizon_weight > 0 else np.zeros((0, 2))
-    ground = sat.pixel_to_ground(sat_px)
+    ground = layer.pixel_to_ground(layer_px)
     free = args.free.split(",")
     print(f"[calib] {len(uv)} paires, {len(horizon)} points d'horizon (poids {args.horizon_weight}), "
-          f"paramètres libres : {free}, GSD sat = {sat.gsd():.2f} m/px")
+          f"paramètres libres : {free}, résolution de la couche = {layer.gsd():.2f} m/px")
 
     init = None
     if args.init:
         cam_px = tuple(map(float, args.cam_px.split(","))) if args.cam_px else None
-        init = legacy_to_model(args.init, sat, w, h, cam_px)
+        init = legacy_to_model(args.init, layer, w, h, cam_px)
         print("[calib] init depuis fichier :", init)
     elif args.model_init:
         init = CameraModel.load(args.model_init)
 
     # --- a priori : c'est ici que sert ton "±10 m" ---
     priors = {}
-    if args.prior_pos:
-        pos = list(map(float, args.prior_pos.split(",")))
-        if len(pos) == 2 and args.cam_px is None:
-            X, Y = sat.pixel_to_ground(pos)[0]  # donné en pixels sat
-        elif len(pos) == 2:
-            X, Y = sat.latlon_to_ground(pos[0], pos[1])
-        else:
-            X, Y = pos[0], pos[1]
-        priors["Xc"] = (X, args.prior_sigma); priors["Yc"] = (Y, args.prior_sigma)
+    given = [o for o, v in (("--prior-pos", args.prior_pos), ("--prior-latlon", args.prior_latlon),
+                            ("--prior-xy", args.prior_xy)) if v]
+    if len(given) > 1:
+        sys.exit(f"Un seul a priori de position à la fois ({', '.join(given)} donnés).")
+    XY = None
+    if args.prior_latlon:
+        lat, lon = _pair(args.prior_latlon, "--prior-latlon LAT,LON")
+        if not layer.has_crs:
+            sys.exit("--prior-latlon : la couche de référence n'a pas de CRS, utilisez --prior-pos COL,ROW")
+        XY = layer.latlon_to_ground(lat, lon)
+    elif args.prior_xy:
+        XY = _pair(args.prior_xy, "--prior-xy X,Y")
+    elif args.prior_pos:
+        col, row = _pair(args.prior_pos, "--prior-pos COL,ROW")
+        if _looks_like_latlon(layer, col, row):
+            sys.exit(f"--prior-pos {args.prior_pos} ressemble à lat,lon (ce point tombe dans la couche "
+                     f"de référence) alors que --prior-pos attend des pixels col,row. "
+                     f"Utilisez --prior-latlon {args.prior_pos}")
+        XY = layer.pixel_to_ground([[col, row]])[0]
+    if XY is not None:
+        priors["Xc"] = (float(XY[0]), args.prior_sigma); priors["Yc"] = (float(XY[1]), args.prior_sigma)
     elif init is not None:
         priors["Xc"] = (init.Xc, args.prior_sigma); priors["Yc"] = (init.Yc, args.prior_sigma)
     if args.prior_h:
@@ -202,8 +257,8 @@ def cmd_calib(args):
         loo = full
     print()
     print(calib.report(model, ground, uv, inl, args.plane_z, loo, horizon=horizon))
-    if sat.georeferenced:
-        lat, lon = sat.ground_to_latlon(model.Xc, model.Yc)
+    if layer.has_crs:
+        lat, lon = layer.ground_to_latlon(model.Xc, model.Yc)
         print(f"\nPosition caméra estimée : lat={lat:.6f} lon={lon:.6f} h={model.Zc:.1f} m")
     fov = 2 * np.degrees(np.arctan(w / (2 * model.f)))
     print(f"Champ horizontal ≈ {fov:.1f}°  ; pixel au sol sur l'axe optique ≈ "
@@ -217,45 +272,74 @@ def cmd_calib(args):
                   f"{v['loo_m']:6.2f} m")
         print("  -> garder le modèle le plus simple dont l'erreur LOO n'est pas battue nettement.")
 
-    save_model(model, args.out, sat)
+    save_model(model, args.out, layer)
     print(f"\n[calib] modèle sauvé : {args.out}")
-    if sat.georeferenced:
-        save_geojson(os.path.splitext(args.out)[0] + ".geojson", [model], sat,
+    if layer.has_crs:
+        save_geojson(os.path.splitext(args.out)[0] + ".geojson", [model], layer,
                      [os.path.basename(args.cam)], args.plane_z)
     if args.fig:
-        gui.plot_residuals(cam, sat, model, uv, sat_px, inl, args.plane_z, out=args.fig, show=False,
+        gui.plot_residuals(cam, layer, model, uv, layer_px, inl, args.plane_z, out=args.fig, show=False,
                            grid_step_m=args.grid, horizon=horizon, grid_align=args.grid_align)
 
 
 def cmd_viz(args):
     cam = _load_cam(args.cam)
-    sat = _load_sat(args)
+    layer = _load_layer(args, args.model)
     model = CameraModel.load(args.model)
-    uv, sat_px, meta = gui.load_pairs(args.pairs)
-    ground = sat.pixel_to_ground(sat_px)
+    uv, layer_px, meta = gui.load_pairs(args.pairs)
+    ground = layer.pixel_to_ground(layer_px)
     inl = calib.robust_inliers(model, ground, uv, args.plane_z)
-    gui.plot_residuals(cam, sat, model, uv, sat_px, inl, args.plane_z, out=args.out,
+    gui.plot_residuals(cam, layer, model, uv, layer_px, inl, args.plane_z, out=args.out,
                        show=not args.no_show, max_dist=args.max_dist, grid_step_m=args.grid,
                        horizon=meta["horizon"], grid_align=args.grid_align)
 
 
 def cmd_ortho(args):
     cam = _load_cam(args.cam)
-    sat = _load_sat(args)
+    layer = _load_layer(args, args.model)
     model = CameraModel.load(args.model)
-    roi = tuple(map(int, args.roi.split(","))) if args.roi else None
-    ortho, mask, overlay = gui.ortho_warp(cam, model, sat, args.plane_z, args.max_dist, roi, args.alpha)
-    cv2.imwrite(args.out, overlay)
-    base = args.out.rsplit(".", 1)
-    cv2.imwrite(f"{base[0]}_ortho_only.{base[1]}", ortho)
-    print(f"[ortho] {args.out} (superposition) et {base[0]}_ortho_only.{base[1]} écrits ; "
-          f"{mask.mean() * 100:.1f}% du sat couvert")
+    roi = None
+    if args.roi:
+        try:
+            roi = tuple(int(v) for v in args.roi.split(","))
+            assert len(roi) == 4
+        except (ValueError, AssertionError):
+            sys.exit(f"--roi : quatre entiers col0,row0,col1,row1 attendus, reçu {args.roi!r}")
+    root, ext = os.path.splitext(args.out)
+    ext = ext or ".png"
+    out_main, out_only = root + ext, f"{root}_ortho_only{ext}"
+    os.makedirs(os.path.dirname(os.path.abspath(out_main)), exist_ok=True)
+    try:
+        ortho, mask, overlay = gui.ortho_warp(cam, model, layer, args.plane_z, args.max_dist, roi, args.alpha)
+    except ValueError as e:
+        sys.exit(f"[ortho] {e}")
+    if ext.lower() in (".tif", ".tiff") and layer.georeferenced:
+        # sortie géoréférencée : se superpose directement à la couche dans un SIG
+        origin = (max(roi[0], 0), max(roi[1], 0)) if roi else (0, 0)
+        try:
+            layer.write_geotiff(out_main, overlay, origin=origin)
+            layer.write_geotiff(out_only, ortho, mask=mask, origin=origin)
+        except Exception as e:
+            sys.exit(f"[ortho] écriture GeoTIFF impossible : {e}")
+        kind = "GeoTIFF géoréférencés, dans le CRS de la couche"
+    else:
+        for path, im in ((out_main, overlay), (out_only, ortho)):
+            try:
+                done = cv2.imwrite(path, im)
+            except cv2.error:
+                done = False
+            if not done:
+                sys.exit(f"[ortho] écriture impossible : {path} (extension non gérée ou dossier protégé)")
+        kind = "images simples" + (" ; --out en .tif pour une sortie géoréférencée"
+                                   if layer.georeferenced else "")
+    print(f"[ortho] {out_main} (superposition) et {out_only} (photo projetée seule) écrits — {kind} ; "
+          f"{mask.mean() * 100:.1f}% de la zone couverte")
 
 
 def cmd_track(args):
     """Transporte les paires d'une image de référence vers d'autres images de la même zone."""
     ref = _load_cam(args.ref)
-    uv0, sat_px, meta = gui.load_pairs(args.ref_pairs)
+    uv0, layer_px, meta = gui.load_pairs(args.ref_pairs)
     hz0 = meta["horizon"]
     print(f"[track] référence : {args.ref} — {len(uv0)} paires, {len(hz0)} pts horizon")
     outs = []
@@ -279,17 +363,17 @@ def cmd_track(args):
             continue
 
         try:
-            M, inl, nm = trk.estimate_image_transform(ref, img, kind=args.mode,
+            M, inl, _ = trk.estimate_image_transform(ref, img, kind=args.mode,
                                                       ransac_px=args.ransac_px)
         except RuntimeError as e:
             print(f"[track] {path} : {e} — points recopiés sans transformation")
-            M, inl, nm = np.eye(3), 0, 0
+            M, inl = np.eye(3), 0
         uv = trk.apply_transform(M, uv0)
         hz = trk.apply_transform(M, hz0) if len(hz0) else hz0
         inside = (uv[:, 0] >= 0) & (uv[:, 0] < img.shape[1]) & (uv[:, 1] >= 0) & (uv[:, 1] < img.shape[0])
         if not inside.all():
             print(f"[track] {path} : {(~inside).sum()} point(s) sortis de l'image, conservés quand même")
-        gui.save_pairs(out, uv, sat_px, {"sat_image": meta.get("sat_image"), "from_pairs": args.ref_pairs,
+        gui.save_pairs(out, uv, layer_px, {"layer_image": meta.get("layer_image"), "from_pairs": args.ref_pairs,
                                          "from_image": args.ref, "image": path,
                                          "transform": [list(map(float, r)) for r in M],
                                          "transform_kind": args.mode, "transform_inliers": inl},
@@ -304,11 +388,11 @@ def cmd_track(args):
     if not args.edit and args.model is None:
         return
 
-    # --sat facultatif : le chemin du satellite est déjà dans le fichier de paires
-    sat_path = args.sat or meta.get("sat_image")
-    if not sat_path or not os.path.exists(sat_path):
-        sys.exit(f"image satellite introuvable ({sat_path!r}). Précisez --sat chemin/sat.tif")
-    sat = SatImage(sat_path, gsd=args.gsd)
+    # --layer facultatif : le chemin de la couche est déjà dans le fichier de paires
+    layer_path = args.layer or meta.get("layer_image")
+    if not layer_path or not os.path.exists(layer_path):
+        sys.exit(f"couche de référence introuvable ({layer_path!r}). Précisez --layer chemin/ref.tif")
+    layer = _load_layer(args, args.model, path=layer_path)
     ref_model = CameraModel.load(args.model) if args.model else None
 
     free = args.free.split(",")
@@ -321,8 +405,8 @@ def cmd_track(args):
         """Recalibrage pose seule (internes figés) utilisé par l'interface et au démarrage."""
         intr = {n: getattr(ref, n) for n in calib.INTR_NAMES}
 
-        def _refit(uv, sat_px, horizon):
-            ground = sat.pixel_to_ground(sat_px)
+        def _refit(uv, layer_px, horizon):
+            ground = layer.pixel_to_ground(layer_px)
             hz = horizon if args.horizon_weight > 0 else np.zeros((0, 2))
             priors = {n: (getattr(ref, n), args.prior_sigma) for n in ("Xc", "Yc", "Zc") if n in free}
             m, inl, _ = calib.fit(ground, uv, ref.w, ref.h, free=free, init=ref, fixed=intr,
@@ -347,7 +431,7 @@ def cmd_track(args):
                   + (f"  [pose initiale : {txt}]" if txt else "")
                   + "\n          'a' ajustement en bloc, glisser un point pour le bouger, "
                     "'r' recalibrer, 'q' sauver et suivant")
-            TkPairPicker(_load_cam(path), sat, out, pairs=(uv, sp), horizon=m2["horizon"],
+            TkPairPicker(_load_cam(path), layer, out, pairs=(uv, sp), horizon=m2["horizon"],
                          model=model_i, z_plane=args.plane_z, refit=refit, meta=m2)
 
     # --- calibration image par image : SEULE la pose bouge, les internes sont figés ---
@@ -356,21 +440,29 @@ def cmd_track(args):
               "sont écrits). Donnez --model cam2.json pour calibrer chaque image.")
         return
     intr = {n: getattr(ref_model, n) for n in calib.INTR_NAMES}   # f, cx, cy, k1..k3, p1, p2
-    print(f"\n[track] calibration par image — internes figés : " +
+    print("\n[track] calibration par image — internes figés : " +
           ", ".join(f"{k}={v:.5g}" for k, v in intr.items() if v) + f" ; libres : {free}")
     print(f"{'image':>26} {'n':>3} {'med px':>7} {'med m':>6} {'Δyaw':>7} {'Δpitch':>7} {'Δroll':>7} "
           f"{'Δpos m':>7} {'Δh m':>6}")
     models, results = [], []
     for path, out in outs:
         uv, sp, m2 = gui.load_pairs(out)
-        ground = sat.pixel_to_ground(sp)
+        if len(uv) < 4:
+            print(f"{os.path.basename(path):>26} {len(uv):>3}  ignorée : il faut au moins 4 paires")
+            continue
+        ground = layer.pixel_to_ground(sp)
         m, _ = refit(uv, sp, m2["horizon"])
         inl = calib.robust_inliers(m, ground, uv, args.plane_z)
         e_px, e_m, _ = calib.errors(m, ground, uv, args.plane_z)
-        os.makedirs(args.out_dir or os.path.dirname(out) or ".", exist_ok=True)
-        mjson = os.path.join(args.out_dir or os.path.dirname(out) or ".",
-                             os.path.splitext(os.path.basename(path))[0] + ".json")
-        save_model(m, mjson, sat, extra=dict(source_image=path, pairs=out,
+        mdir = args.out_dir or os.path.dirname(out) or "."
+        os.makedirs(mdir, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(path))[0]
+        mjson = os.path.join(mdir, stem + ".json")
+        if os.path.abspath(mjson) == os.path.abspath(args.model):
+            mjson = os.path.join(mdir, stem + "_track.json")
+            print(f"[track] {stem}.json est le modèle de référence : modèle de cette image "
+                  f"écrit dans {mjson} pour ne pas l'écraser")
+        save_model(m, mjson, layer, extra=dict(source_image=path, pairs=out,
                                              intrinsics_from=args.model))
         d = np.hypot(m.Xc - ref_model.Xc, m.Yc - ref_model.Yc)
         def dang(a, b):
@@ -380,9 +472,9 @@ def cmd_track(args):
               f"{dang(m.pitch, ref_model.pitch):>+7.3f} {dang(m.roll, ref_model.roll):>+7.3f} "
               f"{d:>7.2f} {m.Zc - ref_model.Zc:>+6.2f}")
         models.append(m); results.append((path, mjson))
-    if sat.georeferenced:
+    if layer.has_crs:
         gj = os.path.join(args.out_dir or ".", "track_cameras.geojson")
-        save_geojson(gj, models, sat, [os.path.basename(p) for p, _ in results], args.plane_z)
+        save_geojson(gj, models, layer, [os.path.basename(p) for p, _ in results], args.plane_z)
     print(f"[track] {len(models)} modèle(s) écrit(s) (un par image), internes identiques à {args.model}")
 
 
@@ -395,14 +487,14 @@ def cmd_joint(args):
     dup = set(free_group) & set(free_pose)
     if dup:
         sys.exit(f"{sorted(dup)} sont à la fois dans --free-group et --free-pose : choisissez.")
-    sites, cams, sats, uvs, spxs, outs, gnames = [], [], [], [], [], [], []
+    sites, cams, layers, uvs, spxs, outs, gnames = [], [], [], [], [], [], []
     w = h = None
 
     # --- liste unifiée des images à traiter ---
     specs = []
     for spec in (args.site or []):
         if len(spec) not in (3, 5):
-            sys.exit("--site CAM SAT PAIRS [LAT LON]")
+            sys.exit("--site CAM COUCHE PAIRS [LAT LON]")
         specs.append(list(spec))
     for group in (args.pairs or []):        # --pairs accepte un glob : tout vient des métadonnées
         for pj in group:
@@ -423,14 +515,14 @@ def cmd_joint(args):
                 if not hits:
                     sys.exit(f"{pj} : aucune image pour '{pat.format(stem=stem)}'")
                 campath = hits[0]
-            satpath = args.sat or md.get("sat_image")
+            layerpath = args.layer or md.get("layer_image") or md.get("sat_image")
             if not campath or not os.path.exists(campath):
                 sys.exit(f"{pj} : image caméra introuvable ({campath!r}). Ce fichier de paires "
                          f"ne mémorise pas son image ; ajoutez --cam-of DOSSIER (les images y sont "
                          f"cherchées sous le nom '{stem}.*') ou --cam-of 'dossier/{{stem}}.jpg'.")
-            if not satpath or not os.path.exists(satpath):
-                sys.exit(f"{pj} : image satellite introuvable ({satpath!r}). Précisez --sat.")
-            specs.append([campath, satpath, pj])
+            if not layerpath or not os.path.exists(layerpath):
+                sys.exit(f"{pj} : couche de référence introuvable ({layerpath!r}). Précisez --layer.")
+            specs.append([campath, layerpath, pj])
     if not specs:
         sys.exit("Aucune image : donnez --site ou --pairs.")
     args.site = specs                        # le reste du code travaille sur cette liste
@@ -441,26 +533,26 @@ def cmd_joint(args):
             h, w = cam.shape[:2]
         elif cam.shape[:2] != (h, w):
             sys.exit(f"{spec[0]} : taille {cam.shape[1]}x{cam.shape[0]} != {w}x{h} — pas la même caméra ?")
-        sat = SatImage(spec[1], gsd=args.gsd)
-        uv, sat_px, meta = gui.load_pairs(spec[2])
-        ground = sat.pixel_to_ground(sat_px)
+        layer = _load_layer(args, path=spec[1])
+        uv, layer_px, meta = gui.load_pairs(spec[2])
+        ground = layer.pixel_to_ground(layer_px)
         priors = {}
         if len(spec) == 5:
-            X, Y = sat.latlon_to_ground(float(spec[3]), float(spec[4]))
+            X, Y = layer.latlon_to_ground(float(spec[3]), float(spec[4]))
             priors["Xc"] = (X, args.prior_sigma); priors["Yc"] = (Y, args.prior_sigma)
         if args.prior_h:
             hv, hs = (args.prior_h.split(",") + [str(args.prior_sigma)])[:2]
             priors["Zc"] = (float(hv), float(hs))
         sites.append(dict(ground=ground, uv=uv, horizon=meta["horizon"] if args.horizon_weight > 0 else None,
                           horizon_w=args.horizon_weight, priors=priors, z_plane=args.plane_z))
-        cams.append(cam); sats.append(sat); uvs.append(uv); spxs.append(sat_px)
+        cams.append(cam); layers.append(layer); uvs.append(uv); spxs.append(layer_px)
         outs.append(os.path.splitext(spec[2])[0].replace("_pairs", "") + "_joint.json")
         # groupe = caméra : image de référence du transport, sinon dossier du fichier de paires,
         # sinon l'image elle-même
         gnames.append(meta.get("from_image") or meta.get("from_pairs")
                       or os.path.basename(os.path.dirname(os.path.abspath(spec[2]))) or spec[0])
         print(f"[joint] image {len(sites)-1} : {spec[0]}  {len(uv)} paires, {len(meta['horizon'])} pts horizon, "
-              f"GSD {sat.gsd():.2f}")
+              f"GSD {layer.gsd():.2f}")
     bounds = {}
     for b in args.bound or []:
         n, lo, hi = b.split(","); bounds[n] = (float(lo), float(hi))
@@ -493,8 +585,8 @@ def cmd_joint(args):
             m = models[groups.index(k)]
             line = (f"  caméra {k} « {os.path.basename(str(lab))} » : "
                     f"X={m.Xc:.2f} Y={m.Yc:.2f} h={m.Zc:.2f} m")
-            if sats[groups.index(k)].georeferenced:
-                lat, lon = sats[groups.index(k)].ground_to_latlon(m.Xc, m.Yc)
+            if layers[groups.index(k)].has_crs:
+                lat, lon = layers[groups.index(k)].ground_to_latlon(m.Xc, m.Yc)
                 line += f"   lat={lat:.6f} lon={lon:.6f}"
             print(line)
         print("\n=== ANGLES PAR IMAGE (écart à la moyenne de sa caméra) ===")
@@ -516,18 +608,18 @@ def cmd_joint(args):
         if args.verbose:
             print(f"\n=== image {i} : {os.path.basename(args.site[i][0])} ===")
             print(calib.report(m, s["ground"], s["uv"], s["inl"], args.plane_z, horizon=s.get("horizon")))
-        save_model(m, outs[i], sats[i])
-    if sats[0].georeferenced and len(set(sat.path for sat in sats)) == 1:
-        save_geojson(os.path.splitext(args.out)[0] + "_cameras.geojson", models, sats[0],
+        save_model(m, outs[i], layers[i])
+    if layers[0].has_crs and len(set(layer.path for layer in layers)) == 1:
+        save_geojson(os.path.splitext(args.out)[0] + "_cameras.geojson", models, layers[0],
                      [os.path.basename(spec[0]) for spec in args.site], args.plane_z)
-    elif sats[0].georeferenced:
-        for i, (m, sat_i, spec) in enumerate(zip(models, sats, args.site)):
-            save_geojson(os.path.splitext(outs[i])[0] + ".geojson", [m], sat_i,
+    elif layers[0].has_crs:
+        for i, (m, layer_i, spec) in enumerate(zip(models, layers, args.site)):
+            save_geojson(os.path.splitext(outs[i])[0] + ".geojson", [m], layer_i,
                          [os.path.basename(spec[0])], args.plane_z)
     # --- un fichier par caméra : internes + position + toutes les images avec leur fenêtre ---
     moves = tw.read_moves(args.moves) if args.moves else {}
     if args.moves:
-        print(f"\n[joint] mouvements lus : " +
+        print("\n[joint] mouvements lus : " +
               ", ".join(f"{k} ({len(v)})" for k, v in sorted(moves.items())))
     outdir = args.out_dir or os.path.dirname(os.path.abspath(args.out)) or "."
     os.makedirs(outdir, exist_ok=True)
@@ -538,16 +630,16 @@ def cmd_joint(args):
         aois = [a for a in aois if a]
         aoi = max(set(aois), key=aois.count) if aois else \
             re.sub(r"[^A-Za-z0-9]+", "", os.path.splitext(os.path.basename(str(lab)))[0]) or f"cam{k}"
-        m0k, satk = models[idx[0]], sats[idx[0]]
+        m0k, layerk = models[idx[0]], layers[idx[0]]
         doc = dict(camera=aoi, n_images=len(idx), plane_z=args.plane_z,
                    intrinsics={n: getattr(m0k, n) for n in ["w", "h"] + list(calib.INTR_NAMES)},
                    position=dict(Xc=m0k.Xc, Yc=m0k.Yc, Zc=m0k.Zc),
                    shared=dict(intrinsics=free_intr, per_camera=free_group, per_image=free_pose),
                    images=[])
-        if satk.georeferenced:
-            lat, lon = satk.ground_to_latlon(m0k.Xc, m0k.Yc)
+        if layerk.has_crs:
+            lat, lon = layerk.ground_to_latlon(m0k.Xc, m0k.Yc)
             doc["position"].update(lat=round(lat, 8), lon=round(lon, 8),
-                                   crs_xy=str(satk.metric_crs), crs_xy_epsg=satk.metric_crs.to_epsg())
+                                   crs_xy=str(layerk.metric_crs), crs_xy_epsg=layerk.metric_crs.to_epsg())
         for i in idx:
             m, s = models[i], sites[i]
             e_px, e_m, _ = calib.errors(m, s["ground"], s["uv"], args.plane_z)
@@ -582,24 +674,24 @@ def cmd_joint(args):
     print(f"\n[joint] internes sauvés : {args.out} ; poses par site : {outs}")
     print("[joint] pour un nouveau site : calib --set " + ",".join(f"{n}={getattr(m0, n):.5g}" for n in free_intr))
 
-    # figures : une par site + une vue groupée si les sites partagent l'image satellite
+    # figures : une par site + une vue groupée si les sites partagent la couche de référence
     if args.fig:
         import matplotlib.pyplot as plt
         base, ext = os.path.splitext(args.fig)
         ext = ext or ".png"
         for i, (m, s) in enumerate(zip(models, sites)):
-            fig = gui.plot_residuals(cams[i], sats[i], m, uvs[i], spxs[i], s["inl"], args.plane_z,
+            fig = gui.plot_residuals(cams[i], layers[i], m, uvs[i], spxs[i], s["inl"], args.plane_z,
                                      out=f"{base}_site{i}{ext}", show=False,
                                      horizon=s.get("horizon"), grid_step_m=args.grid,
                                      grid_align=args.grid_align)
             plt.close(fig)
-        if len(set(sat.path for sat in sats)) == 1:
+        if len(set(layer.path for layer in layers)) == 1:
             names = [os.path.basename(spec[0]) for spec in args.site]
-            fig = gui.plot_overview(sats[0], models, uvs, spxs, [s["inl"] for s in sites],
+            fig = gui.plot_overview(layers[0], models, uvs, spxs, [s["inl"] for s in sites],
                                     args.plane_z, out=f"{base}_groupe{ext}", labels=names)
             plt.close(fig)
         else:
-            print("[joint] vue groupée ignorée : les sites n'utilisent pas la même image satellite")
+            print("[joint] vue groupée ignorée : les sites n'utilisent pas la même couche de référence")
     if args.cross and len(sites) >= 3:
         print("\n=== VALIDATION CROISÉE PAR SITE (internes appris sur les autres) ===")
         cv = calib.cross_validate_sites(sites, w, h, **kw)
@@ -610,18 +702,18 @@ def cmd_joint(args):
 
 
 def cmd_map(args):
-    sat = _load_sat(args)
+    layer = _load_layer(args, args.model)
     model = CameraModel.load(args.model)
     uv = np.array([list(map(float, s.split(","))) for s in args.uv])
     P, ok = model.image_to_ground(uv, args.plane_z)
-    px = sat.ground_to_pixel(P[:, :2])
+    px = layer.ground_to_pixel(P[:, :2])
     for i in range(len(uv)):
         if not ok[i]:
             print(f"{uv[i]} -> au-dessus de l'horizon / hors plan")
             continue
-        s = f"cam {uv[i]} -> sol X={P[i,0]:.2f} Y={P[i,1]:.2f}  sat px=({px[i,0]:.1f}, {px[i,1]:.1f})"
-        if sat.georeferenced:
-            lat, lon = sat.ground_to_latlon(P[i, 0], P[i, 1])
+        s = f"cam {uv[i]} -> sol X={P[i,0]:.2f} Y={P[i,1]:.2f}  couche px=({px[i,0]:.1f}, {px[i,1]:.1f})"
+        if layer.has_crs:
+            lat, lon = layer.ground_to_latlon(P[i, 0], P[i, 1])
             s += f"  lat={lat:.6f} lon={lon:.6f}"
         print(s)
 
@@ -634,8 +726,11 @@ def main(argv=None):
     def common(p, cam=True):
         if cam:
             p.add_argument("--cam", required=True, help="image caméra")
-        p.add_argument("--sat", required=True, help="image satellite (GeoTIFF de préférence)")
-        p.add_argument("--gsd", type=float, default=None, help="m/pixel si le sat n'est pas géoréférencé")
+        p.add_argument("--layer", "--sat", dest="layer", required=True,
+                       help="couche de référence géoréférencée : image satellite ou aérienne, "
+                            "orthophoto drone, carte... (GeoTIFF, JP2, VRT, PNG + fichier monde). "
+                            "--sat est l'ancien nom de cette option")
+        p.add_argument("--gsd", type=float, default=None, help="m/pixel si la couche n'est pas géoréférencée")
         p.add_argument("--plane-z", type=float, default=0.0,
                        help="altitude du plan de référence (marée) dans le repère sol, m")
 
@@ -652,7 +747,7 @@ def main(argv=None):
     p.add_argument("--out", required=True, help="modèle JSON de sortie")
     p.add_argument("--init", default=None, help="ton fichier legacy {intrinsics,extrinsics,georeference}")
     p.add_argument("--model-init", default=None, help="modèle cam2world existant comme init")
-    p.add_argument("--cam-px", default=None, help="col,row de la caméra sur le sat (si pas de GeoTIFF)")
+    p.add_argument("--cam-px", default=None, help="col,row de la caméra sur la couche (si elle n'a pas de CRS)")
     p.add_argument("--f0", type=float, default=None, help="focale a priori (px) pour l'init auto")
     p.add_argument("--free", default=",".join(calib.DEFAULT_FREE),
                    help="paramètres à estimer, séparés par des virgules")
@@ -665,9 +760,12 @@ def main(argv=None):
     p.add_argument("--grid-align", choices=["cam", "north"], default="cam", help="orientation de la grille")
     p.add_argument("--horizon-weight", type=float, default=1.0,
                    help="poids des points d'horizon (0 = ignorer)")
-    p.add_argument("--prior-pos", default=None,
-                   help="position a priori de la caméra : 'col,row' (pixels sat), 'X,Y' (m, avec "
-                        "--cam-px pour lever l'ambiguïté... ) ou 'lat,lon' si GeoTIFF")
+    p.add_argument("--prior-pos", default=None, metavar="COL,ROW",
+                   help="position a priori de la caméra en pixels de la couche de référence")
+    p.add_argument("--prior-latlon", default=None, metavar="LAT,LON",
+                   help="position a priori de la caméra en degrés WGS84 (couche géoréférencée)")
+    p.add_argument("--prior-xy", default=None, metavar="X,Y",
+                   help="position a priori de la caméra en mètres dans le repère sol")
     p.add_argument("--prior-sigma", type=float, default=10.0, help="incertitude position/hauteur (m)")
     p.add_argument("--prior-h", default=None, help="hauteur a priori 'h' ou 'h,sigma' (m)")
     p.add_argument("--prior-f", default=None, help="focale a priori 'f' ou 'f,sigma' (px)")
@@ -691,12 +789,13 @@ def main(argv=None):
     p.add_argument("--no-show", action="store_true")
     p.set_defaults(func=cmd_viz)
 
-    p = sub.add_parser("ortho", help="projeter la photo sur le satellite")
+    p = sub.add_parser("ortho", help="projeter la photo sur la couche de référence")
     common(p)
     p.add_argument("--model", required=True)
-    p.add_argument("--out", required=True)
+    p.add_argument("--out", required=True,
+                   help="image de sortie ; en .tif elle est écrite en GeoTIFF géoréférencé")
     p.add_argument("--max-dist", type=float, default=None, help="distance max au sol (m)")
-    p.add_argument("--roi", default=None, help="col0,row0,col1,row1 en pixels sat")
+    p.add_argument("--roi", default=None, help="col0,row0,col1,row1 en pixels de la couche")
     p.add_argument("--alpha", type=float, default=0.6)
     p.set_defaults(func=cmd_ortho)
 
@@ -713,8 +812,8 @@ def main(argv=None):
                    help="réécraser les fichiers de paires existants (par défaut ils sont repris)")
     p.add_argument("--edit", action="store_true",
                    help="ouvrir chaque résultat dans l'interface pour vérifier/retoucher")
-    p.add_argument("--sat", default=None,
-                   help="image satellite pour --edit (par défaut : celle du fichier de paires)")
+    p.add_argument("--layer", "--sat", dest="layer", default=None,
+                   help="couche de référence pour --edit (par défaut : celle du fichier de paires)")
     p.add_argument("--model", default=None,
                    help="modèle de référence : fournit les internes (FIGÉS) et calibre chaque image")
     p.add_argument("--free", default="Xc,Yc,Zc,yaw,pitch,roll",
@@ -729,11 +828,12 @@ def main(argv=None):
 
     p = sub.add_parser("joint", help="calibration jointe multi-images (internes partagés)")
     p.add_argument("--site", action="append", nargs="+", metavar="ARG",
-                   help="CAM SAT PAIRS [LAT LON] — répéter pour chaque image")
+                   help="CAM COUCHE PAIRS [LAT LON] — répéter pour chaque image")
     p.add_argument("--pairs", action="append", nargs="+", metavar="PAIRS.json",
-                   help="fichiers de paires (glob accepté) ; image caméra et satellite sont lus "
+                   help="fichiers de paires (glob accepté) ; image caméra et couche de référence sont lues "
                         "dans leurs métadonnées (écrites par 'track')")
-    p.add_argument("--sat", default=None, help="satellite imposé pour tous les --pairs")
+    p.add_argument("--layer", "--sat", dest="layer", default=None,
+                   help="couche de référence imposée pour tous les --pairs")
     p.add_argument("--cam-of", default=None, metavar="DOSSIER_OU_MOTIF",
                    help="où trouver l'image d'un --pairs : un dossier (nom déduit du fichier de "
                         "paires) ou un motif, ex. 'selection/{stem}.jpg'")

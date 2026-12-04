@@ -5,7 +5,7 @@ d'images pré-réduites et redimensionnée par cv2.resize. Aucun lag même à 70
 
 Commandes :
     clic gauche caméra   -> point caméra en attente
-    clic gauche sat      -> complète la paire
+    clic gauche couche   -> complète la paire
     molette              -> zoom autour du curseur (les deux vues)
     clic droit maintenu  -> déplacer la vue
     r                    -> recalibrer la pose sur les points actuels (met à jour la croix
@@ -13,11 +13,12 @@ Commandes :
     h                    -> mode horizon : les clics caméra pointent la ligne d'horizon marin
     a                    -> mode ajustement en bloc (micro-déplacement de la caméra) :
                             glisser = translater tous les points, flèches = 1 px (Maj = 10 px),
-                            [ ] = rotation ∓0.05° (Maj ×10), - + = échelle, 0 = tout annuler
+                            [ ] = rotation ∓0.05° (Maj ×10), - + = échelle, 0 = annuler l'ajustement
+                            en cours (depuis l'entrée dans le mode)
     f                    -> ajuster l'image entière        u -> annuler
     s                    -> sauvegarder                    q -> sauvegarder et quitter
-Si un modèle est fourni : chaque clic caméra affiche en cyan la position prédite sur le sat
-et centre la vue satellite dessus.
+Si un modèle est fourni : chaque clic caméra affiche en cyan la position prédite sur la couche
+de référence et centre la vue dessus.
 """
 from __future__ import annotations
 
@@ -29,7 +30,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from .gui import save_pairs
-from .track import similarity_matrix, apply_transform, describe
+from .track import similarity_matrix, apply_transform
 
 
 class ZoomCanvas(tk.Canvas):
@@ -200,13 +201,13 @@ class ZoomCanvas(tk.Canvas):
 
 
 class TkPairPicker:
-    def __init__(self, cam_img, sat, out_path, pairs=None, model=None, z_plane=0.0, horizon=None,
+    def __init__(self, cam_img, layer, out_path, pairs=None, model=None, z_plane=0.0, horizon=None,
                  refit=None, meta=None):
-        self.sat = sat
+        self.layer = layer
         # métadonnées du fichier d'origine (image, from_image, transform...) : conservées à la
         # sauvegarde, sinon le regroupement par caméra de `joint` serait perdu
         self.meta = {k: v for k, v in (meta or {}).items() if k not in ("pairs", "horizon")}
-        self.refit = refit          # callable(uv, sat_px, horizon) -> (modèle, texte) ou None
+        self.refit = refit          # callable(uv, layer_px, horizon) -> (modèle, texte) ou None
         self.horizon = [tuple(map(float, h)) for h in np.asarray(horizon if horizon is not None else [], float).reshape(-1, 2)]
         self.horizon_mode = False
         self.out = out_path
@@ -246,9 +247,9 @@ class TkPairPicker:
         body = ttk.Frame(self.root)
         body.pack(side="top", fill="both", expand=True)
         self.cv_cam = ZoomCanvas(body, cam_img, on_left_drag=self._left_cam)
-        self.cv_sat = ZoomCanvas(body, sat.img, on_left_drag=self._left_sat)
+        self.cv_layer = ZoomCanvas(body, layer.img, on_left_drag=self._left_layer)
         self.cv_cam.pack(side="left", fill="both", expand=True, padx=1)
-        self.cv_sat.pack(side="left", fill="both", expand=True, padx=1)
+        self.cv_layer.pack(side="left", fill="both", expand=True, padx=1)
 
         for key, fn in (("u", self.undo), ("s", self.save), ("q", self.quit), ("f", self.fit_all),
                         ("h", self.toggle_horizon), ("a", self.toggle_adjust), ("r", self.do_refit)):
@@ -281,13 +282,20 @@ class TkPairPicker:
     def toggle_adjust(self):
         self.adjust_mode = not self.adjust_mode
         if self.adjust_mode:
-            if self._orig is None:
-                self._orig = ([p[0] for p in self.pairs], list(self.horizon))
-            self._center0 = self._center()
+            # on repart toujours des points ACTUELS : les paires ajoutées et les retouches
+            # faites depuis le dernier ajustement font partie de la nouvelle base
+            self._rebase_adjust()
             self.horizon_mode = False
             self.hz_btn.configure(text="Mode horizon (h)")
         self.adj_btn.configure(text="QUITTER ajustement (a)" if self.adjust_mode else "Ajuster en bloc (a)")
         self.refresh()
+
+    def _rebase_adjust(self):
+        """Fige les points actuels comme base de l'ajustement et remet la transformation à zéro."""
+        self._orig = ([p[0] for p in self.pairs], list(self.horizon))
+        self._center0 = self._center()
+        self.adj = dict(tx=0.0, ty=0.0, rot=0.0, scale=1.0)
+        self._drag_base = None
 
     def _center(self):
         pts = np.array([p[0] for p in self.pairs] + list(self.horizon), float).reshape(-1, 2)
@@ -298,6 +306,10 @@ class TkPairPicker:
         if self._orig is None:
             return
         cams, hz = self._orig
+        if len(cams) != len(self.pairs) or len(hz) != len(self.horizon):
+            self._rebase_adjust()      # la liste de points a changé : jamais de paire perdue
+            self.refresh()
+            return
         M = similarity_matrix(self.adj["tx"], self.adj["ty"], self.adj["rot"], self.adj["scale"],
                               center=tuple(self._center0))
         new_cam = apply_transform(M, np.array(cams).reshape(-1, 2)) if cams else np.zeros((0, 2))
@@ -308,9 +320,7 @@ class TkPairPicker:
 
     def _ensure_adjust(self):
         if self._orig is None:
-            self._orig = ([p[0] for p in self.pairs], list(self.horizon))
-        if not hasattr(self, "_center0"):
-            self._center0 = self._center()
+            self._rebase_adjust()
 
     def _nudge(self, dx, dy):
         if not self.adjust_mode:
@@ -369,12 +379,21 @@ class TkPairPicker:
             self.refresh()
         elif phase == "click":
             if self._grab and self._grab[1] is not None:
-                return                      # clic sur un point existant : on ne duplique pas
-            self.click_cam(cv, x, y)
+                # clic sur un point existant : on ne duplique pas, et on annule le
+                # micro-déplacement dû au tremblement de la souris pendant le clic
+                kind, i = self._grab
+                if kind == "hz":
+                    self.horizon[i] = self._grab_orig[i]
+                else:
+                    self.pairs[i] = (self._grab_orig[i], self.pairs[i][1])
+                self.refresh()
+                return
+            if 0 <= x < cv.w and 0 <= y < cv.h:     # pas de point hors de l'image
+                self.click_cam(cv, x, y)
 
-    def _left_sat(self, cv, x, y, dx, dy, phase):
+    def _left_layer(self, cv, x, y, dx, dy, phase):
         if phase == "start":
-            self._grab = ("sat", cv.nearest([p[1] for p in self.pairs], x, y))
+            self._grab = ("layer", cv.nearest([p[1] for p in self.pairs], x, y))
             self._grab_orig = [p[1] for p in self.pairs]
         elif phase in ("move", "end") and self._grab and self._grab[1] is not None:
             i = self._grab[1]
@@ -382,8 +401,12 @@ class TkPairPicker:
             self.refresh()
         elif phase == "click":
             if self._grab and self._grab[1] is not None:
+                i = self._grab[1]
+                self.pairs[i] = (self.pairs[i][0], self._grab_orig[i])
+                self.refresh()
                 return
-            self.click_sat(cv, x, y)
+            if 0 <= x < cv.w and 0 <= y < cv.h:
+                self.click_layer(cv, x, y)
 
     def do_refit(self):
         """Réestime la pose sur les points actuels et met à jour la prédiction."""
@@ -428,17 +451,19 @@ class TkPairPicker:
         if self.model is not None:
             P, ok = self.model.image_to_ground(np.array([[x, y]]), self.z_plane)
             if ok[0]:
-                px = self.sat.ground_to_pixel(P[:, :2])[0]
+                px = self.layer.ground_to_pixel(P[:, :2])[0]
                 self.pred = (float(px[0]), float(px[1]))
-                self.cv_sat.center_on(self.pred, scale=max(self.cv_sat.scale, 2.0))
+                self.cv_layer.center_on(self.pred, scale=max(self.cv_layer.scale, 2.0))
         self.refresh()
 
-    def click_sat(self, cv, x, y):
+    def click_layer(self, cv, x, y):
         if self.pending is None:
             return
         self.pairs.append((self.pending, (x, y)))
         self.pending = None
         self.pred = None
+        if self.adjust_mode:
+            self._rebase_adjust()
         self.refresh()
 
     def undo(self):
@@ -449,17 +474,19 @@ class TkPairPicker:
             self.pred = None
         elif self.pairs:
             self.pairs.pop()
+            if self.adjust_mode:
+                self._rebase_adjust()
         self.refresh()
 
     def fit_all(self):
         self.cv_cam.fit()
-        self.cv_sat.fit()
+        self.cv_layer.fit()
 
     def save(self):
         uv = np.array([p[0] for p in self.pairs]).reshape(-1, 2)
         sp = np.array([p[1] for p in self.pairs]).reshape(-1, 2)
         md = dict(self.meta)
-        md["sat_image"] = md.get("sat_image") or self.sat.path
+        md["layer_image"] = md.get("layer_image") or self.layer.path
         save_pairs(self.out, uv, sp, md, horizon=self.horizon)
         print(f"[pick] {len(self.pairs)} paires, {len(self.horizon)} pts horizon sauvés dans {self.out}")
         self.status.set(f"{len(self.pairs)} paires, {len(self.horizon)} pts horizon — sauvé dans {self.out}")
@@ -470,22 +497,22 @@ class TkPairPicker:
 
     # ---- affichage ----
     def refresh(self):
-        cam_m, sat_m = [], []
+        cam_m, layer_m = [], []
         for i, (pc, ps) in enumerate(self.pairs):
             cam_m.append(dict(xy=pc, label=str(i)))
-            sat_m.append(dict(xy=ps, label=str(i)))
+            layer_m.append(dict(xy=ps, label=str(i)))
         for hz in self.horizon:
             cam_m.append(dict(xy=hz, color="orange", shape="plus", r=8))
         if self.pending is not None:
             cam_m.append(dict(xy=self.pending, color="red", shape="plus", r=12))
         if self.pred is not None:
-            sat_m.append(dict(xy=self.pred, color="cyan", shape="cross", r=10, label="prédit"))
+            layer_m.append(dict(xy=self.pred, color="cyan", shape="cross", r=10, label="prédit"))
         if self.model is not None:
-            cam_px = self.sat.ground_to_pixel(self.model.C()[:2])[0]
-            sat_m.append(dict(xy=cam_px, color="red", shape="cross", r=9, label="caméra"))
-        self.cv_cam.markers, self.cv_sat.markers = cam_m, sat_m
+            cam_px = self.layer.ground_to_pixel(self.model.C()[:2])[0]
+            layer_m.append(dict(xy=cam_px, color="red", shape="cross", r=9, label="caméra"))
+        self.cv_cam.markers, self.cv_layer.markers = cam_m, layer_m
         self.cv_cam.render()
-        self.cv_sat.render()
+        self.cv_layer.render()
         st = (f"{len(self.pairs)} paires, {len(self.horizon)} pts horizon | molette: zoom, "
               f"clic droit: déplacer la vue, glisser un point: le déplacer | u s q f h a"
               + (" r" if self.refit is not None else ""))
@@ -499,5 +526,5 @@ class TkPairPicker:
                   f"transl. ({a['tx']:+.1f}, {a['ty']:+.1f}) px, rot {a['rot']:+.3f}°, "
                   f"échelle {a['scale']:.5f} | " + st)
         if self.pending is not None:
-            st += "  [point caméra en attente → cliquez sur le sat]"
+            st += "  [point caméra en attente → cliquez sur la couche]"
         self.status.set(st)

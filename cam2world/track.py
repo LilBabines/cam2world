@@ -3,7 +3,7 @@
 La caméra bouge de quelques pixels à quelques dizaines de pixels entre deux prises. On estime
 la transformation image->image sur les zones fixes (rochers, côte) par appariement de points
 d'intérêt + RANSAC, puis on applique cette transformation aux points caméra des paires. Les
-points satellite, eux, ne changent jamais.
+points de la couche de référence, eux, ne changent jamais.
 
 Modèles disponibles :
     translation  2 ddl  — caméra qui tremble sans tourner

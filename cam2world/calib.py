@@ -223,6 +223,9 @@ def fit(ground, uv, w, h, free=DEFAULT_FREE, init=None, f0=None, z_plane=0.0, ra
             print(f"[fit] {name:28s} -> médiane {cost:8.2f} px   f={m2.f:.0f} h={m2.Zc:.1f}")
         if best is None or cost < best[0]:
             best = (cost, name, m2, r2)
+    if best is None:
+        raise RuntimeError("Calibration impossible : aucun point de départ n'a pu être raffiné "
+                           "(vérifiez les paires et les paramètres libres/imposés).")
     cost, name, model, res = best
     if verbose >= 0:
         print(f"[fit] meilleur départ : {name} (médiane {cost:.2f} px)")
@@ -429,9 +432,12 @@ def fit_joint(sites, w, h, free_intr=("f", "k1"), free_pose=POSE_NAMES, f_scale=
 def cross_validate_sites(sites, w, h, free_intr, free_pose=POSE_NAMES, groups=None, **kw):
     """Pour chaque site : internes estimés sur les autres, pose seule ajustée sur lui.
     Retourne par site (médiane px, médiane m) : l'erreur de généralisation des internes."""
+    # Le site testé est seul : les paramètres partagés par caméra (free_group, typiquement
+    # Xc, Yc, Zc) doivent être ré-estimés avec sa pose, sinon sa position n'est jamais ajustée.
+    free_site = list(free_pose) + [n for n in kw.get("free_group", ()) if n not in free_pose]
     out = []
     for i in range(len(sites)):
-        others = [dict(s) for j, s in enumerate(sites) if j != i]
+        others = [{k: v for k, v in s.items() if k != "inl"} for j, s in enumerate(sites) if j != i]
         g2 = None
         if groups is not None:
             sub = [g for j, g in enumerate(groups) if j != i]
@@ -440,9 +446,10 @@ def cross_validate_sites(sites, w, h, free_intr, free_pose=POSE_NAMES, groups=No
         models, _ = fit_joint(others, w, h, free_intr, free_pose, groups=g2, quiet=True, **kw)
         intr = {n: getattr(models[0], n) for n in free_intr}
         s = sites[i]
-        m, inl, _ = fit(s["ground"], s["uv"], w, h, free=list(free_pose), z_plane=s.get("z_plane", 0.0),
+        m, inl, _ = fit(s["ground"], s["uv"], w, h, free=free_site, z_plane=s.get("z_plane", 0.0),
                         priors=s.get("priors"), horizon=s.get("horizon"), horizon_w=s.get("horizon_w", 1.0),
-                        fixed=intr, verbose=-1)
+                        prior_px=kw.get("prior_px", 20.0), bounds=kw.get("bounds"),
+                        f_scale=kw.get("f_scale", 5.0), fixed=intr, verbose=-1)
         e_px, e_m, _ = errors(m, s["ground"], s["uv"], s.get("z_plane", 0.0))
         out.append((float(np.median(e_px[inl])), float(np.median(e_m[inl])), intr))
     return out

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cam2world"
+version = "0.2.0"
+description = "Projeter une caméra fixe dans le monde réel, vu de dessus, sur une couche géoréférencée"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy",
+    "scipy",
+    "opencv-python-headless",
+    "matplotlib",
+    "pillow",
+    "rasterio",
+    "pyproj",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+cam2world = "cam2world.cli:main"
+
+[tool.setuptools]
+packages = ["cam2world"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
