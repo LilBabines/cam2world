@@ -20,6 +20,13 @@ import cv2
 import numpy as np
 
 
+def _preview(img, max_side=4000):
+    """Image RVB décimée pour l'affichage matplotlib. À utiliser avec extent=(0, w, h, 0) :
+    les coordonnées affichées restent celles de l'image entière."""
+    k = max(1, int(np.ceil(max(img.shape[:2]) / max_side)))
+    return _bgr2rgb(np.ascontiguousarray(img[::k, ::k]))
+
+
 def _bgr2rgb(img):
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
@@ -249,7 +256,7 @@ def plot_residuals(cam_img, layer, model, uv, layer_px, inl=None, z_plane=0.0, o
     ax1.set_title(f"Caméra — flèches = erreur ×10 — grille sol {step:g} m")
     ax1.legend(loc="lower right", fontsize=8)
 
-    ax2.imshow(_bgr2rgb(layer.img), extent=(0, layer.w, layer.h, 0))
+    ax2.imshow(_preview(layer.img), extent=(0, layer.w, layer.h, 0))
     ax2.set_aspect(layer.pixel_aspect())               # couche en degrés : pixels non carrés au sol
     ax2.plot(layer_px[ok, 0], layer_px[ok, 1], "o", mfc="none", mec="yellow", ms=7, label="pointé")
     ax2.plot(layer_px[~ok, 0], layer_px[~ok, 1], "s", mfc="none", mec="red", ms=9, label="rejeté")
@@ -397,7 +404,7 @@ def plot_overview(layer, models, sites_uv, sites_layerpx, inls=None, z_plane=0.0
     cmap = plt.get_cmap("tab10")
     aspect = layer.pixel_aspect()
     fig, ax = plt.subplots(figsize=(13, 13 * layer.h * aspect / layer.w))
-    ax.imshow(_bgr2rgb(layer.img), extent=(0, layer.w, layer.h, 0))
+    ax.imshow(_preview(layer.img), extent=(0, layer.w, layer.h, 0))
     ax.set_aspect(aspect)
     for i, (m, uv, spx, inl) in enumerate(zip(models, sites_uv, sites_layerpx, inls)):
         col = cmap(i % 10)

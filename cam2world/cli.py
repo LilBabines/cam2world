@@ -1,16 +1,20 @@
-"""cam2world : projeter une caméra fixe dans le monde réel, vu de dessus.
+"""cam2world : projeter les images d'une caméra fixe dans le monde réel, vu de dessus.
 
-La couche de référence (--layer) est n'importe quel raster géoréférencé : image satellite ou
-aérienne, orthophoto drone, carte... (--sat, l'ancien nom de l'option, marche toujours).
+Cas courant — un dossier d'images et le polygone de la zone photographiée :
 
-  cam2world pick   --cam cam1.jpg --layer ref.tif [--gsd 0.5] --pairs cam1_pairs.json [--model cam1.json]
-  cam2world calib  --cam cam1.jpg --layer ref.tif --pairs cam1_pairs.json --out cam1.json
-                   [--init legacy.json | --f0 6500] [--free f,Xc,Yc,Zc,yaw,pitch,roll,k1,k2]
-                   [--loo] [--compare-dist] [--plane-z 0]
-  cam2world viz    --cam cam1.jpg --layer ref.tif --pairs cam1_pairs.json --model cam1.json [--out fig.png]
-  cam2world ortho  --cam cam1.jpg --layer ref.tif --model cam1.json --out ortho.tif [--max-dist 800]
-  cam2world map    --layer ref.tif --model cam1.json --uv 1234,2345 3456,4321   (pixels -> sol / lat-lon)
-  cam2world track, cam2world joint : voir le README
+  cam2world init   --images photos/ --zone zone.geojson --project projet/
+  cam2world pick   --project projet/      pointer des points communs image / couche de référence
+  cam2world calib  --project projet/      estimer la caméra, contrôler la figure
+  cam2world apply  --project projet/      projeter toutes les images, découpées sur la zone
+  cam2world status --project projet/      où en est le projet
+
+Commandes de détail (chacune accepte --project, ou ses fichiers un par un) :
+
+  cam2world fetch  --zone zone.geojson --out couche.tif      télécharger une couche de référence
+  cam2world viz    --cam a.jpg --layer couche.tif --pairs a_pairs.json --model a.json
+  cam2world ortho  --cam a.jpg --layer couche.tif --model a.json --out a_ortho.tif [--zone zone.geojson]
+  cam2world map    --layer couche.tif --model a.json --uv 1234,2345      (pixels -> sol / lat-lon)
+  cam2world track, joint, relayer : voir le README
 
 Sans installation : python -m cam2world ... depuis la racine du dépôt.
 """
@@ -159,7 +163,42 @@ def _looks_like_latlon(layer, a, b):
     return bool(np.isfinite([c, r]).all() and 0 <= c <= layer.w and 0 <= r <= layer.h)
 
 
+def _resolve(args, need=()):
+    """Complète les options absentes à partir du projet (--project) puis vérifie qu'il ne manque
+    rien. Retourne le projet, ou None quand la commande est utilisée sans projet."""
+    proj = None
+    if getattr(args, "project", None):
+        from .project import Project, ProjectError
+        try:
+            proj = Project.load(args.project)
+        except ProjectError as e:
+            sys.exit(str(e))
+        for name, value in (("cam", proj.ref_image), ("layer", proj.layer), ("pairs", proj.pairs),
+                            ("gsd", proj.data.get("gsd")), ("plane_z", proj.plane_z)):
+            if hasattr(args, name) and getattr(args, name) is None:
+                setattr(args, name, value)
+    if hasattr(args, "plane_z") and args.plane_z is None:
+        args.plane_z = 0.0
+    missing = [n for n in need if getattr(args, n, None) is None]
+    if missing:
+        sys.exit("Option(s) manquante(s) : " + ", ".join("--" + n.replace("_", "-") for n in missing)
+                 + " (ou --project DOSSIER)")
+    return proj
+
+
+def _project_model(proj, args):
+    """Avec un projet, le modèle par défaut est celui de l'image demandée s'il existe (écrit par
+    `apply`), sinon le modèle de référence."""
+    if proj is None or args.model is not None:
+        return
+    own = proj.image_model(args.cam) if getattr(args, "cam", None) else None
+    if own or os.path.exists(proj.model):
+        args.model = own or proj.model
+
+
 def cmd_pick(args):
+    proj = _resolve(args, ("cam", "layer", "pairs"))
+    _project_model(proj, args)
     cam = _load_cam(args.cam)
     layer = _load_layer(args, args.model)
     pairs, horizon, meta_pick = None, None, None
@@ -174,9 +213,19 @@ def cmd_pick(args):
         TkPairPicker(cam, layer, args.pairs, **kw)
     else:
         gui.PairPicker(cam, layer, args.pairs, **kw)
+    if proj:
+        print(f"[pick] ensuite : cam2world calib --project {args.project}")
 
 
 def cmd_calib(args):
+    proj = _resolve(args, ("cam", "layer", "pairs"))
+    if proj:
+        args.out = args.out or proj.model
+        args.fig = proj.figure if args.fig is None else args.fig
+    if not args.out:
+        sys.exit("Option manquante : --out (modèle JSON de sortie), ou --project DOSSIER")
+    if not os.path.exists(args.pairs):
+        sys.exit(f"{args.pairs} : pas encore de paires. Pointez-les d'abord avec `cam2world pick`.")
     cam = _load_cam(args.cam)
     h, w = cam.shape[:2]
     layer = _load_layer(args, None if args.init else args.model_init)
@@ -280,9 +329,16 @@ def cmd_calib(args):
     if args.fig:
         gui.plot_residuals(cam, layer, model, uv, layer_px, inl, args.plane_z, out=args.fig, show=False,
                            grid_step_m=args.grid, horizon=horizon, grid_align=args.grid_align)
+    if proj:
+        print(f"[calib] regardez {args.fig or 'la figure (--fig)'} : si les croix tombent sur les cercles, "
+              f"projetez toutes les images avec : cam2world apply --project {args.project}")
 
 
 def cmd_viz(args):
+    proj = _resolve(args, ("cam", "layer", "pairs"))
+    _project_model(proj, args)
+    if not args.model:
+        sys.exit("Option manquante : --model (ou un projet déjà calibré)")
     cam = _load_cam(args.cam)
     layer = _load_layer(args, args.model)
     model = CameraModel.load(args.model)
@@ -294,23 +350,78 @@ def cmd_viz(args):
                        horizon=meta["horizon"], grid_align=args.grid_align)
 
 
+def _zone_window(zone_path, layer):
+    """(roi, masque) d'un fichier de zone sur la grille de la couche."""
+    from .zone import Zone, ZoneError
+    try:
+        return Zone.load(zone_path).layer_mask(layer)
+    except ZoneError as e:
+        sys.exit(f"Zone : {e}")
+
+
+def project_image(cam, model, layer, plane_z=0.0, max_dist=None, roi=None, zone_mask=None, alpha=0.6):
+    """Projette une image caméra vue de dessus sur la grille de la couche.
+    Retourne (photo projetée, masque, superposition, part couverte) ; avec un masque de zone,
+    la projection est découpée sur la zone et la part couverte est celle de la zone."""
+    ortho, mask, overlay = gui.ortho_warp(cam, model, layer, plane_z, max_dist, roi, alpha)
+    if zone_mask is None:
+        return ortho, mask, overlay, float(mask.mean())
+    mask = mask & zone_mask
+    ortho[~mask] = 0
+    c0, r0 = max(roi[0], 0), max(roi[1], 0)
+    base = layer.img[r0:r0 + mask.shape[0], c0:c0 + mask.shape[1]]
+    overlay[~mask] = base[~mask]
+    return ortho, mask, overlay, float(mask[zone_mask].mean()) if zone_mask.any() else 0.0
+
+
+def _write_projection(layer, path, ortho, mask, roi):
+    """Photo projetée seule, transparente hors champ : GeoTIFF si possible, sinon image simple."""
+    origin = (max(roi[0], 0), max(roi[1], 0)) if roi else (0, 0)
+    if os.path.splitext(path)[1].lower() in (".tif", ".tiff") and layer.georeferenced:
+        layer.write_geotiff(path, ortho, mask=mask, origin=origin)
+        return True
+    img = ortho
+    if os.path.splitext(path)[1].lower() == ".png":
+        img = np.dstack([ortho, np.where(mask, 255, 0).astype(np.uint8)])       # canal alpha
+    try:
+        done = cv2.imwrite(path, img)
+    except cv2.error:
+        done = False
+    if not done:
+        raise OSError(f"écriture impossible : {path} (extension non gérée ou dossier protégé)")
+    return False
+
+
 def cmd_ortho(args):
+    proj = _resolve(args, ("cam", "layer"))
+    _project_model(proj, args)
+    if proj:
+        args.zone = args.zone or proj.zone
+        args.out = args.out or proj.ortho_path(args.cam, ".tif")
+    for name in ("model", "out"):
+        if not getattr(args, name):
+            sys.exit(f"Option manquante : --{name} (ou --project DOSSIER)")
     cam = _load_cam(args.cam)
     layer = _load_layer(args, args.model)
     model = CameraModel.load(args.model)
-    roi = None
+    roi, zone_mask = None, None
+    if args.roi and args.zone:
+        sys.exit("--roi et --zone délimitent tous deux la sortie : n'en donnez qu'un")
     if args.roi:
         try:
             roi = tuple(int(v) for v in args.roi.split(","))
             assert len(roi) == 4
         except (ValueError, AssertionError):
             sys.exit(f"--roi : quatre entiers col0,row0,col1,row1 attendus, reçu {args.roi!r}")
+    elif args.zone:
+        roi, zone_mask = _zone_window(args.zone, layer)
     root, ext = os.path.splitext(args.out)
     ext = ext or ".png"
     out_main, out_only = root + ext, f"{root}_ortho_only{ext}"
     os.makedirs(os.path.dirname(os.path.abspath(out_main)), exist_ok=True)
     try:
-        ortho, mask, overlay = gui.ortho_warp(cam, model, layer, args.plane_z, args.max_dist, roi, args.alpha)
+        ortho, mask, overlay, cover = project_image(cam, model, layer, args.plane_z, args.max_dist, roi,
+                                                    zone_mask, args.alpha)
     except ValueError as e:
         sys.exit(f"[ortho] {e}")
     if ext.lower() in (".tif", ".tiff") and layer.georeferenced:
@@ -333,7 +444,7 @@ def cmd_ortho(args):
         kind = "images simples" + (" ; --out en .tif pour une sortie géoréférencée"
                                    if layer.georeferenced else "")
     print(f"[ortho] {out_main} (superposition) et {out_only} (photo projetée seule) écrits — {kind} ; "
-          f"{mask.mean() * 100:.1f}% de la zone couverte")
+          f"{cover * 100:.1f}% de la zone couverte")
 
 
 def cmd_track(args):
@@ -701,7 +812,251 @@ def cmd_joint(args):
         print("  -> si ces erreurs sont proches de celles de l'ajustement joint, les internes généralisent.")
 
 
+def cmd_fetch(args):
+    from . import fetch as ft
+    try:
+        if args.list is not None:
+            names = ft.list_layers(args.url, args.list or None)
+            print("\n".join(names) if names else "aucune couche ne correspond")
+            return
+        given = [o for o, v in (("--zone", args.zone), ("--like", args.like), ("--bbox", args.bbox),
+                                ("--center", args.center)) if v]
+        if len(given) != 1:
+            sys.exit("Donnez la zone par une seule option : --zone POLYGONE.geojson, --like RASTER, "
+                     "--bbox LON_MIN,LAT_MIN,LON_MAX,LAT_MAX ou --center LAT,LON --size METRES")
+        if args.zone:
+            from .zone import Zone, ZoneError
+            try:
+                bbox = Zone.load(args.zone).bbox
+            except ZoneError as e:
+                sys.exit(f"[fetch] {e}")
+        elif args.like:
+            bbox = ft.bbox_like(args.like)
+        elif args.bbox:
+            try:
+                bbox = tuple(float(v) for v in args.bbox.split(","))
+                assert len(bbox) == 4
+            except (ValueError, AssertionError):
+                sys.exit(f"--bbox : quatre nombres lon_min,lat_min,lon_max,lat_max attendus, reçu {args.bbox!r}")
+        else:
+            lat, lon = _pair(args.center, "--center LAT,LON")
+            try:
+                size = [float(v) for v in args.size.split(",")]
+                assert len(size) in (1, 2) and min(size) > 0
+            except (ValueError, AssertionError):
+                sys.exit(f"--size : largeur[,hauteur] en mètres attendus, reçu {args.size!r}")
+            bbox = ft.bbox_around(lat, lon, *size)
+
+        if args.all is not None:                       # toutes les couches d'une sélection
+            if not args.out_dir:
+                sys.exit("--all écrit plusieurs fichiers : donnez --out-dir DOSSIER")
+            results = ft.fetch_all(args.out_dir, bbox, selection=args.all, res=args.res, url=args.url,
+                                   crs=args.crs, fmt=args.format, margin=args.margin,
+                                   preview_only=args.preview_only, overwrite=args.overwrite,
+                                   native=args.native, native_max=args.native_max)
+            print(f"\n[fetch] bilan — {len(results)} couche(s) examinée(s)")
+            order = ("téléchargée", "déjà là", "aperçu", "doublon", "trop grossière", "échec", "refusée",
+                     "vide", "hors zone")
+            for status in order:
+                rows = [r for r in results if r["status"] == status]
+                if not rows:
+                    continue
+                if status in ("vide", "hors zone"):
+                    print(f"  {status:<12} {len(rows)} couche(s) sans image sur la zone")
+                    continue
+                for r in rows:
+                    where = os.path.basename(r["path"]) if r["path"] else ""
+                    print(f"  {status:<12} {r['layer']:<52} {where}  {r['detail']}")
+            if any(r["status"] in ("téléchargée", "déjà là", "aperçu") for r in results) and args.url == ft.IGN_WMS:
+                print(f"[fetch] source à créditer : {ft.IGN_CREDIT}")
+            return
+
+        if not args.out:
+            sys.exit("--out est obligatoire (fichier .tif à écrire), ou --all avec --out-dir")
+        root, ext = os.path.splitext(args.out)
+        out = root + (ext or ".tif")
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        got = ft.fetch(out, bbox, res=args.res, url=args.url, wms_layer=args.wms_layer, crs=args.crs,
+                       fmt=args.format, margin=args.margin, native=args.native)
+    except ft.FetchError as e:
+        sys.exit(f"[fetch] {e}")
+    use = got["shade"] or out
+    print(f"[fetch] {out} écrit ({got['width']}x{got['height']} px, {os.path.getsize(out) / 1e6:.0f} Mo) "
+          f"— à utiliser avec --layer {use}")
+    if args.url == ft.IGN_WMS:
+        print(f"[fetch] source à créditer : {ft.IGN_CREDIT}")
+
+
+def cmd_relayer(args):
+    """Convertit des fichiers de paires d'une couche de référence vers une autre : les points
+    gardent leur position au sol, seuls leurs pixels de couche changent."""
+    if not args.out and not args.out_dir:
+        sys.exit("Donnez --out (un seul fichier) ou --out-dir (plusieurs fichiers)")
+    if args.out and len(args.pairs) > 1:
+        sys.exit("--out ne vaut que pour un seul fichier de paires ; utilisez --out-dir")
+    try:
+        src = GeoLayer(getattr(args, "from"), gsd=None)
+        dst = GeoLayer(args.to, gsd=None, metric_crs=src.metric_crs)
+    except (FileNotFoundError, ValueError) as e:
+        sys.exit(f"Couche de référence : {e}")
+    if not (src.has_crs and dst.has_crs):
+        sys.exit("[relayer] les deux couches doivent être géoréférencées avec un CRS")
+    for pj in args.pairs:
+        uv, px, meta = gui.load_pairs(pj)
+        new_px = dst.ground_to_pixel(src.pixel_to_ground(px))
+        outside = int(((new_px[:, 0] < 0) | (new_px[:, 0] > dst.w) | (new_px[:, 1] < 0) | (new_px[:, 1] > dst.h)).sum())
+        out = args.out or os.path.join(args.out_dir, os.path.basename(pj))
+        if os.path.abspath(out) == os.path.abspath(pj):
+            sys.exit(f"[relayer] {out} : refus d'écraser le fichier d'origine, choisissez un autre dossier")
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        keep = {k: v for k, v in meta.items() if k not in ("pairs", "horizon", "layer_image")}
+        keep.update(layer_image=os.path.abspath(args.to), converted_from_layer=os.path.abspath(getattr(args, "from")))
+        gui.save_pairs(out, uv, new_px, keep, meta["horizon"])
+        print(f"[relayer] {pj} -> {out} : {len(uv)} paires"
+              + (f", dont {outside} hors de la nouvelle couche" if outside else ""))
+    print("[relayer] les deux couches n'ont pas exactement le même calage : vérifiez les points avec "
+          "`pick` sur la nouvelle couche, glissez ceux qui sont décalés, puis recalibrez")
+
+
+def cmd_init(args):
+    """Prépare un projet à partir d'un dossier d'images et du polygone de la zone."""
+    from . import fetch as ft
+    from .project import ProjectError, create
+    from .zone import Zone, ZoneError
+    try:
+        proj = create(args.project, args.images, args.zone, layer=args.layer, ref=args.ref,
+                      plane_z=args.plane_z, res=args.res, margin=args.margin, url=args.url,
+                      wms_layer=args.wms_layer, native=args.native)
+    except (ProjectError, ZoneError) as e:
+        sys.exit(f"[init] {e}")
+    if args.gsd:
+        proj.data["gsd"] = args.gsd
+        proj.save()
+    if args.layer:                                    # couche fournie : couvre-t-elle la zone ?
+        try:
+            lon0, lat0, lon1, lat1 = ft.bbox_like(proj.layer)
+            if proj.zone:
+                z = Zone.load(proj.zone).bbox
+                if z[2] < lon0 or z[0] > lon1 or z[3] < lat0 or z[1] > lat1:
+                    sys.exit(f"[init] la zone est entièrement hors de la couche {proj.layer} : "
+                             f"vérifiez que les deux fichiers décrivent le même endroit")
+                if z[0] < lon0 or z[1] < lat0 or z[2] > lon1 or z[3] > lat1:
+                    print("[init] ATTENTION : la zone dépasse de la couche de référence ; la partie qui "
+                          "dépasse ne sera pas projetée")
+        except ft.FetchError as e:
+            if not args.gsd:
+                sys.exit(f"[init] {e}\nSi cette couche est une simple image, donnez sa résolution avec --gsd "
+                         f"(m/pixel) ; sans géoréférencement, pas de coordonnées ni de découpe sur la zone.")
+    print(f"[init] projet prêt : {proj.root}")
+    print(f"[init] couche de référence : {proj.layer}")
+    print(f"""
+Étapes suivantes
+  1. Pointer 20 à 40 points communs à l'image de référence et à la couche, au niveau du plan
+     (sol plat, surface de l'eau), bien répartis dans l'image :
+         cam2world pick --project {args.project}
+  2. Calibrer la caméra et contrôler la figure produite :
+         cam2world calib --project {args.project}
+  3. Projeter toutes les images du dossier, découpées sur la zone :
+         cam2world apply --project {args.project}
+À tout moment : cam2world status --project {args.project}""")
+
+
+def cmd_status(args):
+    from .project import Project, ProjectError
+    try:
+        proj = Project.load(args.project)
+        steps, nxt = proj.status()
+    except ProjectError as e:
+        sys.exit(str(e))
+    print(f"Projet {proj.root}")
+    for name, done, detail in steps:
+        print(f"  [{'x' if done else ' '}] {name:<20} {detail}")
+    print(f"\nProchaine étape : {nxt}" if nxt else "\nTout est fait : les images projetées sont dans "
+          + proj.ortho_dir)
+
+
+def cmd_apply(args):
+    """Applique la calibration à toutes les images du projet : suit les petits mouvements de la
+    caméra d'une image à l'autre, ajuste la pose de chaque image, puis projette chaque image
+    vue de dessus, découpée sur la zone."""
+    from .project import Project, ProjectError
+    try:
+        proj = Project.load(args.project)
+        images, other = proj.images()
+    except ProjectError as e:
+        sys.exit(str(e))
+    if not os.path.exists(proj.pairs) or not os.path.exists(proj.model):
+        sys.exit(f"[apply] le projet n'est pas encore calibré. Faites d'abord :\n"
+                 f"  cam2world pick --project {args.project}\n  cam2world calib --project {args.project}")
+    if not images:
+        sys.exit(f"[apply] aucune image dans {proj.images_dir}")
+    if other:
+        print(f"[apply] {len(other)} image(s) ignorée(s), d'une autre taille que l'image de référence")
+    os.makedirs(proj.per_image_dir, exist_ok=True)
+
+    # un pointage ou une calibration refaits rendent caducs les fichiers par image déjà écrits
+    newest = max(os.path.getmtime(proj.pairs), os.path.getmtime(proj.model))
+
+    def stale(path):
+        return os.path.exists(path) and os.path.getmtime(path) < newest
+    old = [os.path.join(proj.per_image_dir, n) for n in os.listdir(proj.per_image_dir) if n.endswith("_pairs.json")]
+    old = [p for p in old if stale(p)]
+    if old and not args.keep_pairs:
+        print(f"[apply] la référence a changé : {len(old)} fichier(s) de paires par image sont recalculés "
+              f"(--keep-pairs pour les garder)")
+        for p in old:
+            os.remove(p)
+
+    gsd = proj.data.get("gsd")
+    targs = ["track", "--ref", proj.ref_image, "--ref-pairs", proj.pairs, "--cam", *images,
+             "--model", proj.model, "--layer", proj.layer, "--out-dir", proj.per_image_dir,
+             "--mode", args.mode, "--free", args.free, "--plane-z", str(proj.plane_z)]
+    if gsd:
+        targs += ["--gsd", str(gsd)]
+    cmd_track(build_parser().parse_args(targs))
+    if args.no_ortho:
+        return
+
+    layer = GeoLayer(proj.layer, gsd=gsd, metric_crs=_model_crs(proj.model))
+    roi, zone_mask = _zone_window(proj.zone, layer) if proj.zone and layer.has_crs else (None, None)
+    ext = ".tif" if layer.georeferenced else ".png"
+    os.makedirs(proj.ortho_dir, exist_ok=True)
+    print(f"\n[apply] projection de {len(images)} image(s) dans {proj.ortho_dir}"
+          + (" — découpées sur la zone" if zone_mask is not None else ""))
+    done, kept, covers = 0, 0, []
+    for path in images:
+        mpath = proj.image_model(path)
+        name = os.path.basename(path)
+        if not mpath:
+            print(f"  {name:<40} pas de modèle (trop peu de points) : ignorée")
+            continue
+        out = proj.ortho_path(path, ext)
+        if os.path.exists(out) and not stale(out) and not args.overwrite:
+            kept += 1
+            continue
+        try:
+            ortho, mask, _, cover = project_image(_load_cam(path), CameraModel.load(mpath), layer, proj.plane_z,
+                                                  args.max_dist, roi, zone_mask)
+            _write_projection(layer, out, ortho, mask, roi)
+        except (ValueError, OSError) as e:
+            print(f"  {name:<40} échec : {e}")
+            continue
+        done += 1
+        covers.append(cover)
+        print(f"  {name:<40} -> {os.path.basename(out)}   {cover * 100:5.1f}% "
+              + ("de la zone" if zone_mask is not None else "de la couche"))
+    print(f"[apply] {done} image(s) projetée(s)" + (f", {kept} déjà faite(s) (--overwrite pour les refaire)" if kept else "")
+          + (f" ; couverture moyenne {100 * float(np.mean(covers)):.0f}%" if covers else ""))
+    if covers and zone_mask is not None and float(np.mean(covers)) < 0.05:
+        print("[apply] ATTENTION : presque rien de la zone n'est dans le champ projeté. Vérifiez le polygone, "
+              "la calibration, ou augmentez --max-dist.")
+
+
 def cmd_map(args):
+    proj = _resolve(args, ("layer",))
+    _project_model(proj, args)
+    if not args.model:
+        sys.exit("Option manquante : --model (ou un projet déjà calibré)")
     layer = _load_layer(args, args.model)
     model = CameraModel.load(args.model)
     uv = np.array([list(map(float, s.split(","))) for s in args.uv])
@@ -718,33 +1073,74 @@ def cmd_map(args):
         print(s)
 
 
-def main(argv=None):
+def build_parser():
     ap = argparse.ArgumentParser(prog="cam2world", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p, cam=True):
+        p.add_argument("--project", default=None, metavar="DOSSIER",
+                       help="dossier de projet (voir `init`) : fournit l'image de référence, la couche, "
+                            "les paires et le modèle, qu'il n'y a alors plus besoin de préciser")
         if cam:
-            p.add_argument("--cam", required=True, help="image caméra")
-        p.add_argument("--layer", "--sat", dest="layer", required=True,
+            p.add_argument("--cam", default=None, help="image caméra (défaut avec --project : l'image de référence)")
+        p.add_argument("--layer", "--sat", dest="layer", default=None,
                        help="couche de référence géoréférencée : image satellite ou aérienne, "
                             "orthophoto drone, carte... (GeoTIFF, JP2, VRT, PNG + fichier monde). "
                             "--sat est l'ancien nom de cette option")
         p.add_argument("--gsd", type=float, default=None, help="m/pixel si la couche n'est pas géoréférencée")
-        p.add_argument("--plane-z", type=float, default=0.0,
-                       help="altitude du plan de référence (marée) dans le repère sol, m")
+        p.add_argument("--plane-z", type=float, default=None,
+                       help="altitude du plan de référence (marée) dans le repère sol, m (défaut 0)")
+
+    p = sub.add_parser("init", help="préparer un projet : dossier d'images + polygone de la zone")
+    p.add_argument("--images", required=True, metavar="DOSSIER", help="dossier des images de la caméra")
+    p.add_argument("--zone", default=None, metavar="POLYGONE",
+                   help="polygone de la zone photographiée (GeoJSON ; Shapefile ou GeoPackage si fiona est installé)")
+    p.add_argument("--project", required=True, metavar="DOSSIER", help="dossier de projet à créer")
+    p.add_argument("--layer", "--sat", dest="layer", default=None,
+                   help="votre propre couche de référence géoréférencée ; sans elle, les photographies "
+                        "aériennes de l'IGN sont téléchargées sur la zone (France)")
+    p.add_argument("--ref", default=None, metavar="IMAGE",
+                   help="image de référence, sur laquelle on pointera (défaut : la première du dossier)")
+    p.add_argument("--plane-z", type=float, default=0.0, help="altitude du plan de référence, m (défaut 0)")
+    p.add_argument("--gsd", type=float, default=None, help="m/pixel si --layer n'est pas géoréférencée")
+    p.add_argument("--margin", type=float, default=100.0,
+                   help="marge téléchargée autour de la zone, m (défaut 100) : il faut des repères fixes à pointer")
+    p.add_argument("--res", type=float, default=0.2, help="résolution de la couche téléchargée, m/pixel")
+    p.add_argument("--url", default=None, help="autre service WMS que celui de l'IGN")
+    p.add_argument("--wms-layer", default=None, help="autre couche du service (voir `fetch --list`)")
+    p.add_argument("--native", action="store_true", help="couche sur sa grille d'origine (voir `fetch`)")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("status", help="où en est un projet, et quelle est la prochaine commande")
+    p.add_argument("--project", required=True, metavar="DOSSIER")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("apply", help="projeter toutes les images d'un projet, découpées sur la zone")
+    p.add_argument("--project", required=True, metavar="DOSSIER")
+    p.add_argument("--mode", choices=["translation", "similarity", "affine", "homography"], default="similarity",
+                   help="mouvement de la caméra toléré d'une image à l'autre (défaut : similarity)")
+    p.add_argument("--free", default="Xc,Yc,Zc,yaw,pitch,roll",
+                   help="paramètres de pose réajustés pour chaque image ; yaw,pitch,roll si la caméra ne "
+                        "fait que tourner sur son support")
+    p.add_argument("--max-dist", type=float, default=None, help="distance max projetée depuis la caméra, m")
+    p.add_argument("--overwrite", action="store_true", help="refaire les projections déjà présentes")
+    p.add_argument("--keep-pairs", action="store_true",
+                   help="garder les paires par image déjà écrites même si la référence a changé")
+    p.add_argument("--no-ortho", action="store_true", help="s'arrêter aux modèles par image, sans projeter")
+    p.set_defaults(func=cmd_apply)
 
     p = sub.add_parser("pick", help="pointer les paires (interface)")
     common(p)
-    p.add_argument("--pairs", required=True, help="fichier JSON de paires (créé/complété)")
+    p.add_argument("--pairs", default=None, help="fichier JSON de paires (créé/complété)")
     p.add_argument("--model", default=None, help="modèle existant pour afficher la prédiction")
     p.add_argument("--ui", choices=["tk", "mpl"], default="tk", help="interface : tkinter (défaut) ou matplotlib")
     p.set_defaults(func=cmd_pick)
 
     p = sub.add_parser("calib", help="estimer le modèle")
     common(p)
-    p.add_argument("--pairs", required=True)
-    p.add_argument("--out", required=True, help="modèle JSON de sortie")
+    p.add_argument("--pairs", default=None)
+    p.add_argument("--out", default=None, help="modèle JSON de sortie")
     p.add_argument("--init", default=None, help="ton fichier legacy {intrinsics,extrinsics,georeference}")
     p.add_argument("--model-init", default=None, help="modèle cam2world existant comme init")
     p.add_argument("--cam-px", default=None, help="col,row de la caméra sur la couche (si elle n'a pas de CRS)")
@@ -780,8 +1176,8 @@ def main(argv=None):
 
     p = sub.add_parser("viz", help="figure résidus + empreinte")
     common(p)
-    p.add_argument("--pairs", required=True)
-    p.add_argument("--model", required=True)
+    p.add_argument("--pairs", default=None)
+    p.add_argument("--model", default=None)
     p.add_argument("--out", default=None)
     p.add_argument("--max-dist", type=float, default=None)
     p.add_argument("--grid", type=float, default=None, help="pas de la grille sol (m)")
@@ -791,9 +1187,11 @@ def main(argv=None):
 
     p = sub.add_parser("ortho", help="projeter la photo sur la couche de référence")
     common(p)
-    p.add_argument("--model", required=True)
-    p.add_argument("--out", required=True,
+    p.add_argument("--model", default=None)
+    p.add_argument("--out", default=None,
                    help="image de sortie ; en .tif elle est écrite en GeoTIFF géoréférencé")
+    p.add_argument("--zone", default=None, metavar="POLYGONE",
+                   help="découper la projection sur ce polygone (GeoJSON)")
     p.add_argument("--max-dist", type=float, default=None, help="distance max au sol (m)")
     p.add_argument("--roi", default=None, help="col0,row0,col1,row1 en pixels de la couche")
     p.add_argument("--alpha", type=float, default=0.6)
@@ -868,13 +1266,62 @@ def main(argv=None):
     p.add_argument("--grid-align", choices=["cam", "north"], default="cam")
     p.set_defaults(func=cmd_joint)
 
+    p = sub.add_parser("fetch", help="télécharger une couche de référence (BD ORTHO de l'IGN par défaut)")
+    p.add_argument("--out", default=None, help="GeoTIFF à écrire")
+    p.add_argument("--zone", default=None, metavar="POLYGONE",
+                   help="prendre l'emprise d'un polygone (GeoJSON) ; ajoutez --margin pour voir autour")
+    p.add_argument("--like", default=None, metavar="RASTER",
+                   help="prendre la même emprise qu'un raster géoréférencé existant")
+    p.add_argument("--bbox", default=None, metavar="LON_MIN,LAT_MIN,LON_MAX,LAT_MAX", help="emprise en degrés WGS84")
+    p.add_argument("--center", default=None, metavar="LAT,LON", help="centre de la zone en degrés WGS84")
+    p.add_argument("--size", default="2000", metavar="L[,H]",
+                   help="avec --center : largeur[,hauteur] de la zone en mètres (défaut 2000)")
+    p.add_argument("--margin", type=float, default=0.0, help="marge ajoutée autour de la zone (m)")
+    p.add_argument("--res", type=float, default=0.2, help="résolution demandée en m/pixel (défaut 0.2)")
+    p.add_argument("--url", default="https://data.geopf.fr/wms-r", help="adresse du service WMS")
+    p.add_argument("--wms-layer", default="ORTHOIMAGERY.ORTHOPHOTOS",
+                   help="nom de la couche du service (voir --list) ; défaut : les photographies "
+                        "aériennes les plus récentes de l'IGN, jusqu'à 20 cm")
+    p.add_argument("--all", nargs="?", const="photos", default=None, metavar="SELECTION",
+                   help="télécharger toutes les couches d'une sélection qui montrent quelque chose sur la "
+                        "zone, dans --out-dir. SELECTION : photos, irc, pleiades, spot, lidar et/ou des "
+                        "fragments de nom, séparés par des virgules (défaut : photos)")
+    p.add_argument("--out-dir", default=None, help="dossier de sortie pour --all")
+    p.add_argument("--preview-only", action="store_true",
+                   help="avec --all : ne produire que les aperçus et la planche-contact, sans télécharger")
+    p.add_argument("--overwrite", action="store_true", help="avec --all : refaire les fichiers déjà présents")
+    p.add_argument("--native", action="store_true",
+                   help="demander chaque couche sur sa grille d'origine, sans rééchantillonnage : le plus "
+                        "précis (le fichier est alors dans la projection de la couche, pas en UTM)")
+    p.add_argument("--native-max", type=float, default=None, metavar="METRES",
+                   help="avec --all : ne garder que les images dont la résolution native est au moins aussi "
+                        "fine, ex. 0.25 pour le 20 cm seulement (les altitudes ne sont pas concernées)")
+    p.add_argument("--crs", default=None, help="CRS projeté de sortie, ex. EPSG:2154 (défaut : zone UTM locale)")
+    p.add_argument("--format", default="image/geotiff",
+                   help="format demandé au service : image/geotiff (sans perte) ou image/jpeg (plus léger)")
+    p.add_argument("--list", nargs="?", const="", default=None, metavar="MOTIF",
+                   help="lister les couches du service dont le nom contient MOTIF, sans rien télécharger")
+    p.set_defaults(func=cmd_fetch)
+
+    p = sub.add_parser("relayer", help="convertir des fichiers de paires vers une autre couche de référence")
+    p.add_argument("--pairs", nargs="+", required=True)
+    p.add_argument("--from", required=True, metavar="COUCHE", help="couche sur laquelle les paires ont été pointées")
+    p.add_argument("--to", required=True, metavar="COUCHE", help="nouvelle couche")
+    p.add_argument("--out", default=None, help="fichier de sortie (un seul fichier de paires)")
+    p.add_argument("--out-dir", default=None, help="dossier de sortie (mêmes noms de fichiers)")
+    p.set_defaults(func=cmd_relayer)
+
     p = sub.add_parser("map", help="convertir des pixels caméra en coordonnées sol")
     common(p, cam=False)
-    p.add_argument("--model", required=True)
+    p.add_argument("--model", default=None)
     p.add_argument("--uv", nargs="+", required=True, help="u,v [u,v ...]")
     p.set_defaults(func=cmd_map)
 
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     args.func(args)
 
 

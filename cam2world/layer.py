@@ -223,6 +223,17 @@ class GeoLayer:
         x, y = self._ll_to_metric.transform(lon, lat)
         return float(x), float(y)
 
+    def lonlat_to_pixel(self, lonlat):
+        """Points (N,2) en longitude/latitude WGS84 -> pixels de la couche (N,2)."""
+        if not self.has_crs:
+            raise ValueError("Pas de CRS : impossible de convertir lon/lat (couche non géoréférencée).")
+        ll = np.asarray(lonlat, float).reshape(-1, 2)
+        if self._ll_to_metric is None:
+            from pyproj import Transformer
+            self._ll_to_metric = Transformer.from_crs("EPSG:4326", self.metric_crs, always_xy=True)
+        x, y = self._ll_to_metric.transform(ll[:, 0], ll[:, 1])
+        return self.ground_to_pixel(np.column_stack([x, y]))
+
     def ground_to_latlon(self, X, Y):
         if not self.has_crs:
             raise ValueError("Pas de CRS : impossible de convertir en lat/lon.")

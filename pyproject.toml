@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cam2world"
-version = "0.2.0"
-description = "Projeter une caméra fixe dans le monde réel, vu de dessus, sur une couche géoréférencée"
+version = "0.3.0"
+description = "Projeter les images d'une caméra fixe dans le monde réel : un dossier d'images, le polygone de la zone, des images géoréférencées vues de dessus"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
@@ -20,6 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest"]
+vector = ["fiona"]        # zones en Shapefile ou GeoPackage (le GeoJSON est lu sans rien de plus)
 
 [project.scripts]
 cam2world = "cam2world.cli:main"

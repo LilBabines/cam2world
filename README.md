@@ -1,222 +1,293 @@
-# cam2world — projeter une caméra fixe dans le monde réel
+# cam2world — projeter les images d'une caméra fixe dans le monde réel
 
-Une caméra fixe voit la scène en perspective. cam2world estime son modèle physique (focale,
-position, hauteur, cap, tangage, roulis, distorsion) pour **projeter chaque pixel dans le monde
-réel, vu de dessus**, sur n'importe quelle couche géoréférencée : image satellite ou aérienne
-haute résolution, orthophoto drone, carte marine, export de tuiles... Le modèle est estimé à
-partir de paires de points (pixel caméra ↔ pixel de la couche de référence). Tout le calcul
-géométrique passe par OpenCV.
+Une caméra fixe voit sa scène en perspective. cam2world estime où elle est et comment elle
+regarde (position, hauteur, cap, tangage, roulis, focale, distorsion), puis **projette chaque
+image vue de dessus, en coordonnées géographiques** : on obtient des images géoréférencées
+superposables à une carte, et la position au sol de n'importe quel pixel.
 
-**Hypothèse de plan.** Un pixel caméra est projeté sur un plan horizontal d'altitude
-`--plane-z` (plan d'eau, quais). Ce qui dépasse du plan (relief, mâts, toits) est projeté trop
-loin : cam2world convient à ce qui est à la surface de l'eau ou au sol plat, pas au relief.
+Le cas prévu : vous avez **un dossier d'images** prises par une caméra fixe et **le polygone
+de la zone** qu'elle photographie.
+
+## Ce qu'il vous faut
+
+- **Un dossier d'images d'une même caméra fixe.** Même taille d'image, même cadrage à quelques
+  pixels près : les petits mouvements de la caméra d'une image à l'autre sont suivis et
+  corrigés. Une caméra par projet ; les images d'une autre taille sont ignorées.
+- **Le polygone de la zone**, en GeoJSON. Dans QGIS : *Couche > Créer une couche > Nouvelle
+  couche temporaire en mémoire* (type Polygone), dessinez la zone, puis clic droit sur la couche
+  *> Exporter > Sauvegarder les entités sous*, format GeoJSON, SCR EPSG:4326. Sans QGIS, le site
+  geojson.io fait la même chose. Les Shapefile et GeoPackage sont lus si `fiona` est installé.
+- **Une couche de référence** : une image géoréférencée de la zone vue de dessus, sur laquelle
+  vous reconnaîtrez des détails de vos photos. En France elle est téléchargée automatiquement
+  (photographies aériennes de l'IGN, jusqu'à 20 cm). Ailleurs, fournissez la vôtre avec
+  `--layer` : orthophoto drone, image satellite, carte (GeoTIFF, JPEG2000, VRT, PNG ou JPEG avec
+  fichier monde).
+- **Une scène à peu près plane** et quelques dizaines de repères fixes visibles à la fois sur
+  vos photos et sur la couche. Voir [Limites](#limites).
 
 ## Installation
+
     pip install -e .                     # installe la commande `cam2world` et ses dépendances
-    sudo apt install python3-tk          # tkinter pour l'interface de pointage
+    sudo apt install python3-tk          # tkinter, pour l'interface de pointage (Linux)
 
 Sans installation, `python -m cam2world ...` marche depuis la racine du dépôt (dépendances :
 numpy scipy opencv-python-headless matplotlib pillow rasterio pyproj). Tests : `pip install
-pytest && pytest`. Le dépôt contient un exemple : `img.jpg` (caméra) et `sat.tif` (couche).
+pytest && pytest`.
 
-## Couche de référence (`--layer`)
-N'importe quel raster géoréférencé lisible par GDAL/rasterio : GeoTIFF, JPEG2000, VRT, PNG ou
-JPEG + fichier monde... en RVB, une bande (ombrage de MNT) ou palette (carte scannée).
+## Démarrage rapide
 
-- **Repère sol** : toujours en mètres, X = est, Y = nord. Une couche en UTM garde son CRS ;
-  toute autre projection (degrés, Web Mercator, Lambert, pieds...) est ramenée à la zone UTM
-  locale, où les distances sont justes à mieux que 0,1 % près. Le cap (`yaw`) est compté depuis
-  le nord de cette grille UTM, à moins de 3° du nord géographique.
-- **Un modèle, plusieurs couches** : le modèle mémorise son repère sol (`crs_xy_epsg`). Dès
-  qu'une commande reçoit `--model`, la couche est ramenée dans ce repère : un modèle calibré
-  sur une image satellite sert tel quel pour projeter sur une orthophoto drone ou une carte.
-- **Couche non géoréférencée** (PNG/JPG simple) : ajouter `--gsd 0.5` (m/pixel), le repère sol
-  devient local et il n'y a pas de sortie lat/lon.
-- **Pixels** : coordonnées continues, (0, 0) = coin haut-gauche de la couche.
+    cam2world init   --images photos/ --zone zone.geojson --project projet/
+    cam2world pick   --project projet/
+    cam2world calib  --project projet/
+    cam2world apply  --project projet/
+
+1. **`init`** vérifie les images, choisit l'image de référence (la première du dossier, ou
+   `--ref nom.jpg` : prenez une image nette, par temps clair), copie la zone et récupère la couche
+   de référence sur la zone élargie de 100 m (`--margin`). Avec votre propre couche :
+   `--layer ma_couche.tif`.
+2. **`pick`** ouvre l'image de référence à gauche et la couche à droite. Cliquez un détail sur
+   l'image, puis le même détail sur la couche ; recommencez 20 à 40 fois. Voir
+   [Réussir le pointage](#réussir-le-pointage).
+3. **`calib`** estime la caméra et écrit `projet/calibration.png`. Regardez-la : chaque croix
+   (point reprojeté) doit tomber sur son cercle (point cliqué). Voir
+   [Contrôler la calibration](#contrôler-la-calibration).
+4. **`apply`** traite tout le dossier : il repère le petit déplacement de chaque image par
+   rapport à l'image de référence, réajuste la pose de la caméra pour cette image, et écrit sa
+   projection vue de dessus, découpée sur la zone.
+
+`cam2world status --project projet/` dit à tout moment où vous en êtes et quelle commande lancer.
+
+### Ce que contient le dossier de projet
+
+    projet/
+      cam2world_project.json   les chemins du projet
+      zone.geojson             la zone, en WGS84
+      couche.tif               la couche de référence téléchargée
+      reference_pairs.json     vos points                                   (pick)
+      modele.json              la caméra : position, hauteur, angles, focale (calib)
+      calibration.png          figure de contrôle                           (calib)
+      images/NOM.json          la pose de la caméra pour chaque image       (apply)
+      ortho/NOM.tif            chaque image vue de dessus, découpée sur la zone (apply)
+
+Les fichiers de `ortho/` sont des GeoTIFF dans la projection de la couche, transparents hors de
+la zone et hors du champ de la caméra : glissez-les dans QGIS, ils se posent au bon endroit.
+
+Ajouter des images plus tard : déposez-les dans le dossier et relancez `apply`, seules les
+nouvelles sont projetées. Si vous refaites le pointage ou la calibration, `apply` recalcule tout.
+
+## Réussir le pointage
+
+La qualité du résultat se joue ici.
+
+- **Des repères fixes, au niveau du plan.** Angle de quai, pied de poteau, marquage au sol,
+  rocher à sa ligne d'eau, bord de bassin. Jamais le sommet d'un objet (toit, mât, cime) : il
+  n'est pas dans le plan et fausse tout. Pas d'objets qui bougent (véhicules, bateaux au
+  mouillage).
+- **Bien répartis** dans toute l'image, près et loin, à gauche et à droite. Des points tous
+  alignés ou tous dans un coin ne suffisent pas.
+- **Pas trop près de l'horizon** : au-delà d'environ 20 fois la hauteur de la caméra, un pixel
+  couvre plusieurs mètres.
+- **L'horizon, si on le voit.** Touche `h`, puis 5 à 10 clics le long de la ligne d'horizon
+  marin, sur toute la largeur. C'est la contrainte la plus forte de l'image : elle fixe le
+  tangage et le roulis et empêche la focale et la hauteur de dériver.
+
+Interface : clic gauche image puis clic gauche couche ; molette = zoom ; clic droit maintenu =
+déplacer ; glisser un point le corrige ; `u` annule, `s` sauve, `q` sauve et quitte.
+`--ui mpl` ouvre une interface matplotlib de secours.
+
+Une fois un premier modèle obtenu, `pick` affiche en cyan où il prédit chaque point sur la
+couche : pratique pour compléter le pointage et repérer un clic faux.
+
+## Contrôler la calibration
+
+`calib` affiche l'erreur de reprojection (en pixels et en mètres) et écrit la figure
+`calibration.png` :
+
+- cercles jaunes = points cliqués, croix cyan = les mêmes points selon le modèle, flèches
+  magenta = l'écart, grossi 10 fois ; carrés rouges = points rejetés comme aberrants ;
+- grille verte = grille métrique au sol, droite sur la couche, déformée par la perspective
+  dans l'image ;
+- ligne orange pointillée = horizon prédit ; il doit passer sur l'horizon réel ;
+- contour orange sur la couche = bords gauche et droit du champ de la caméra.
+
+Si le résultat est mauvais, corrigez ou ajoutez des points et relancez. Si la calibration part
+vers une solution absurde (caméra à 300 m de haut, focale énorme), donnez-lui ce que vous savez :
+
+    cam2world calib --project projet/ --prior-latlon 43.2951,5.3740 --prior-sigma 10 \
+                    --prior-h 12,3 --prior-f 3000,500
+
+`--prior-latlon` = position approximative de la caméra et `--prior-sigma` son incertitude en
+mètres ; `--prior-h` = hauteur et incertitude ; `--prior-f` = focale en pixels et incertitude.
+`--prior-pos COL,ROW` donne la position en pixels de la couche, `--prior-xy X,Y` en mètres.
+
+Options utiles : `--loo` (validation en retirant chaque point à son tour : l'erreur honnête),
+`--compare-dist` (quels coefficients de distorsion sont justifiés), `--free` (paramètres
+estimés, par défaut `f,Xc,Yc,Zc,yaw,pitch,roll,k1`), `--set f=3000,k1=-0.2` (imposer des
+valeurs connues), `--bound Zc,2,50` (borner un paramètre).
+
+## Projeter les images
+
+`apply` enchaîne, pour chaque image du dossier :
+
+1. le **suivi** : la transformation entre l'image de référence et cette image est estimée sur
+   les détails fixes de la scène, et vos points sont transportés avec ;
+2. la **pose** : position et angles sont réajustés sur ces points ; focale et distorsion,
+   propres à l'appareil, restent celles de la calibration ;
+3. la **projection**, découpée sur la zone, avec la part de la zone effectivement couverte.
+
+Un tableau donne, image par image, l'écart de pose par rapport à la référence : c'est la mesure
+du mouvement de la caméra.
+
+Options : `--mode translation` si la caméra tremble sans tourner, `similarity` (défaut) pour
+translation, rotation et zoom, `affine` ou `homography` pour de plus gros déplacements ;
+`--free yaw,pitch,roll` si la caméra ne fait que pivoter sur un support rigide (plus stable) ;
+`--max-dist 500` limite la distance projetée ; `--overwrite` refait tout ; `--no-ortho` s'arrête
+aux poses.
+
+**Plan de référence et marée.** La projection se fait sur un plan horizontal d'altitude
+`--plane-z` (0 par défaut ; à donner à `init`). Sur l'eau, calibrez sur des repères fixes puis
+projetez au niveau d'eau du moment : rien à recalibrer.
+
+## La couche de référence
+
+N'importe quel raster géoréférencé lisible par GDAL : GeoTIFF, JPEG2000, VRT, PNG ou JPEG avec
+fichier monde, en couleurs, en niveaux de gris (ombrage de relief) ou à palette (carte scannée).
+
+- **Repère sol** : toujours en mètres, X = est, Y = nord. Une couche en UTM garde sa projection ;
+  toute autre (degrés, Web Mercator, Lambert, pieds...) est ramenée à la zone UTM locale, où les
+  distances sont justes à mieux que 0,1 % près. Le cap est compté depuis le nord de cette grille.
+- **Un modèle, plusieurs couches** : le modèle mémorise son repère sol. Un modèle calibré sur une
+  couche sert tel quel pour projeter sur une autre, quelle que soit sa projection.
+- **Image non géoréférencée** : ajoutez `--gsd 0.5` (mètres par pixel). Le repère devient local,
+  sans coordonnées géographiques ni découpe sur la zone.
 - La couche est chargée en entier en mémoire : au-delà de quelques centaines de millions de
-  pixels, découpe-la autour de la zone utile avant de pointer (les paires sont enregistrées
-  en pixels de la couche).
+  pixels, découpez-la autour de la zone avant de pointer.
 
-`--sat` (ancien nom de `--layer`), `SatImage` (ancien nom de `GeoLayer`) et les fichiers de
-paires écrits avec les clés `sat_px` / `sat_image` restent acceptés.
+### Télécharger une couche (France)
 
-## Workflow (une caméra)
+La Géoplateforme de l'IGN sert sans clé ni compte ses photographies aériennes (jusqu'à 20 cm) et
+les modèles d'altitude LiDAR HD, sous Licence Ouverte Etalab 2.0. Toute réutilisation doit
+créditer l'IGN.
 
-1. Pointer 20-40 paires, bien réparties, uniquement sur le plan de référence
-   (angles de pontons, pieds de bittes, arêtes de quai au niveau de l'eau ; jamais de mât/toit,
-   rien près de l'horizon) :
+    cam2world fetch --zone zone.geojson --margin 100 --out couche.tif
+    cam2world fetch --center 43.2951,5.3740 --size 2000 --out couche.tif      # 2 km de côté
+    cam2world fetch --bbox 5.36,43.29,5.38,43.30 --out couche.tif             # lon/lat min, lon/lat max
+    cam2world fetch --like autre.tif --out couche.tif                         # même emprise qu'un raster
 
-       cam2world pick --cam cam1.jpg --layer ref.tif --pairs cam1_pairs.json
+**Choisir la prise de vue.** L'IGN publie une couche par année. Si la plus récente ne convient
+pas (reflets, ombres, travaux), `--all` les passe toutes en revue, écarte les vides et les
+doublons, et écrit une planche-contact `apercu.jpg` pour les comparer d'un coup d'œil :
 
-   Interface tkinter : clic gauche caméra puis clic gauche couche ; molette = zoom autour du
-   curseur ; clic droit maintenu = déplacer ; f ajuste, u annule, s sauve, q sauve et quitte.
-   Touche `h` : mode horizon — les clics sur l'image caméra pointent la ligne d'horizon marin
-   (5 à 10 points répartis sur toute la largeur). C'est la contrainte la plus forte de toute
-   l'image : elle fixe tangage et roulis et empêche focale et hauteur de dériver.
-   `--ui mpl` pour l'ancienne interface matplotlib.
+    cam2world fetch --zone zone.geojson --all --out-dir couches/ --preview-only   # regarder
+    cam2world fetch --zone zone.geojson --all --out-dir couches/                  # télécharger
 
-2. Calibrer. Initialisation automatique par homographie + RANSAC, ou depuis ton fichier existant :
+Sélections pour `--all`, à combiner par des virgules : `photos` (défaut), `irc` (infrarouge
+couleur : l'eau y est sombre, la végétation ressort), `lidar` (relief LiDAR HD à 50 cm),
+`pleiades` et `spot` (satellite), ou un fragment de nom de couche (`fetch --list ORTHO`).
+Une couche d'altitudes est écrite en mètres avec, à côté, son ombrage `..._ombrage.tif` : c'est
+lui qu'on passe à `--layer`.
 
-       cam2world calib --cam cam1.jpg --layer ref.tif --pairs cam1_pairs.json \
-              --out cam1.json --loo --compare-dist --fig cam1_residus.png
-       # avec ton JSON :   --init legacy.json   (ajouter --cam-px col,row si la couche n'a pas de CRS)
-       # focale a priori pour l'init auto :  --f0 6500
+**Le plus précis possible.** `--native-max 0.25` ne garde que les images annoncées à 20 cm, et
+`--native` demande chaque couche sur sa grille d'origine, sans rééchantillonnage :
 
-   **A priori (fortement conseillé)** : sur un plan, position, focale et tangage sont couplés ;
-   avec peu de points l'optimiseur peut partir vers une solution absurde. Donne ce que tu sais :
+    cam2world fetch --zone zone.geojson --all photos,irc,lidar --native --native-max 0.25 --out-dir couches/
 
-       --prior-pos 130,820         # position caméra en pixels de la couche (col,row)
-       --prior-latlon 41.3405,9.2561   # ou en degrés WGS84 ; --prior-xy X,Y en mètres (repère sol)
-       --prior-sigma 10            # incertitude (m) sur la position
-       --prior-h 40,5              # hauteur a priori et son sigma (m)
-       --prior-f 6500,800          # focale a priori (px) si tu en as une idée
+Autres options : `--res 0.4` allège les fichiers, `--format image/jpeg` accélère le
+téléchargement, `--wms-layer` choisit une couche précise, `--url` vise un autre service WMS.
 
-   Des bornes physiques sont toujours actives (focale, hauteur, distorsion) ; si un
-   paramètre finit "bloqué à une borne", le message te dit lequel fixer.
+### Changer de couche en cours de route
 
-   `--free` choisit les paramètres estimés (défaut : f,Xc,Yc,Zc,yaw,pitch,roll,k1).
-   cx,cy restent au centre et fx = fy : ce sont les hypothèses qui rendent le problème
-   identifiable sur un plan. `--compare-dist` dit quels coefficients de distorsion
-   sont réellement justifiés par la validation leave-one-out.
+Les modèles restent valables. Les points, eux, sont enregistrés en pixels de la couche :
+`relayer` les convertit en gardant chacun au même endroit au sol.
 
-3. Re-pointer avec assistance (le modèle prédit la position sur la couche de chaque clic caméra) :
+    cam2world init    --images photos/ --zone zone.geojson --project projet2/ --layer nouvelle.tif
+    cam2world relayer --pairs projet/reference_pairs.json --from projet/couche.tif --to nouvelle.tif \
+                      --out projet2/reference_pairs.json
 
-       cam2world pick ... --model cam1.json
+Deux sources n'ont jamais exactement le même calage : rouvrez ensuite les points avec
+`pick --project projet2/`, glissez ceux qui sont décalés, et recalibrez.
 
-4. Visualiser / utiliser :
+## Sans projet : les commandes une par une
 
-       cam2world viz   --cam cam1.jpg --layer ref.tif --pairs cam1_pairs.json --model cam1.json
-       cam2world ortho --cam cam1.jpg --layer ref.tif --model cam1.json --out cam1_ortho.tif --max-dist 600
-       cam2world map   --layer ref.tif --model cam1.json --uv 1234,2345 5000,4000
+Chaque commande accepte ses fichiers explicitement, pour un traitement à la carte :
 
-   `ortho` écrit la superposition (`cam1_ortho.tif`) et la photo projetée seule, transparente
-   hors champ (`cam1_ortho_ortho_only.tif`). En `.tif`, ce sont des GeoTIFF dans le CRS de la
-   couche, à glisser dans QGIS ; en `.png` ou `.jpg`, de simples images alignées sur la couche.
-   `--roi col0,row0,col1,row1` limite la zone.
+    cam2world pick  --cam a.jpg --layer couche.tif --pairs a_pairs.json [--model a.json]
+    cam2world calib --cam a.jpg --layer couche.tif --pairs a_pairs.json --out a.json --loo --fig a.png
+    cam2world viz   --cam a.jpg --layer couche.tif --pairs a_pairs.json --model a.json
+    cam2world ortho --cam a.jpg --layer couche.tif --model a.json --out a_ortho.tif [--zone zone.geojson]
+    cam2world map   --layer couche.tif --model a.json --uv 1234,2345 5000,4000
 
-Deuxième caméra : mêmes commandes avec ses propres fichiers.
+`ortho` écrit la superposition sur la couche (`a_ortho.tif`) et la photo projetée seule
+(`a_ortho_ortho_only.tif`) ; `--zone` découpe sur un polygone, `--roi col0,row0,col1,row1` sur
+une fenêtre, `--max-dist` limite la distance. `map` donne la position au sol et la
+latitude/longitude de pixels de l'image.
 
-## Lire la figure
-Grille verte = grille métrique au sol (pas affiché dans le titre), alignée sur l'axe optique et
-centrée sur la caméra (`--grid-align north` pour est/nord), droite sur la couche par
-construction, projetée dans l'image caméra avec perspective et distorsion. Ligne orange
-pointillée = horizon marin du modèle (courbure terrestre incluse), triangles = horizon pointé :
-s'ils ne coïncident pas, le modèle est faux. Contour orange sur la couche = bords gauche/droit de
-l'image caméra au sol. Flèches magenta = erreur de reprojection ×10.
+## Aller plus loin
 
-## Quels points pointer
-Uniquement des repères fixes et au niveau de l'eau : rochers émergés à leur ligne de flottaison,
-ligne d'eau des plages et des rives, bouées fixes, pontons. Pas de bateaux au mouillage : ils
-évitent sur leur ancre de plusieurs mètres en quelques minutes. Évite la zone proche de
-l'horizon (au-delà de ~20 fois la hauteur de la caméra, un pixel couvre plusieurs mètres).
+### Vérifier le suivi image par image
 
-## Plusieurs sites, même caméra : calibration jointe
-Une seule focale et une seule distorsion pour tous les sites, une pose par site, tous les
-points dans le même ajustement. C'est ce qui rend les internes identifiables quand chaque site
-ne couvre qu'une partie de l'image.
+`apply` s'appuie sur `track`, utilisable seul pour contrôler ou retoucher les points transportés :
 
-    cam2world joint --out intrinsics.json --free-intr f,k1 --prior-h 20,10 --cross \
-        --site cam1.jpg ref1.tif cam1_pairs.json 41.3405 9.2561 \
-        --site cam2.jpg ref2.tif cam2_pairs.json \
-        --site cam3.jpg ref3.tif cam3_pairs.json
+    cam2world track --ref photos/ref.jpg --ref-pairs projet/reference_pairs.json \
+        --cam photos/*.jpg --model projet/modele.json --out-dir projet/images/ --edit
 
-### Calibration ultime : toutes les images de toutes les caméras
-Une caméra fixe qui ne fait que tourner garde la même position d'une date à l'autre. On peut
-donc partager trois niveaux : internes communs à toutes les images, position commune aux images
-d'une même caméra, angles propres à chaque image.
+`--edit` ouvre chaque image dans l'interface. Touche `a` = **ajustement en bloc** : glisser
+déplace tous les points d'un coup, flèches = 1 px (Maj = 10 px), `[` `]` = rotation, `-` `+` =
+échelle, `0` = annuler l'ajustement en cours. Touche `r` = réajuster la pose sur les points
+actuels. `apply --keep-pairs` conserve ensuite vos retouches.
 
-    cam2world joint --out intrinsics.json --free-intr f,k1 --free-group Xc,Yc,Zc \
-        --horizon-weight 3 --cross \
-        --pairs runs/pairs_cam2/*_pairs.json --pairs runs/pairs_cam3/*_pairs.json
+### Plusieurs caméras ou plusieurs sites : calibration jointe
 
-`--pairs` accepte les jokers du shell : l'image caméra et la couche de référence sont lues dans les
-métadonnées écrites par `track`. Si elles manquent ou si les fichiers ont bougé, `--cam-of
-'selection/{stem}.jpg'` reconstruit le chemin des images (`{stem}` = nom du JSON sans `_pairs`)
-et `--layer ref.tif` impose la couche pour tout le monde. Le regroupement par caméra utilise
-l'image de référence du transport ; à défaut, le **dossier** du fichier de paires
-(`runs/pairs_cam2/` → caméra « pairs_cam2 »), ce qui convient si un dossier = une caméra.
-`--site CAM COUCHE PAIRS [LAT LON]` reste disponible pour désigner les images une par une.
+Quand le même modèle d'appareil est installé à plusieurs endroits, ou qu'une caméra a été
+recalée à plusieurs dates, `joint` estime une seule focale et une seule distorsion pour toutes
+les images, avec une pose par image. C'est ce qui rend ces paramètres fiables quand chaque
+vue ne couvre qu'une partie de l'image.
 
-`--free-group Xc,Yc,Zc` rend la position commune ; `--free-pose` (défaut `yaw,pitch,roll` dès
-qu'un `--free-group` est donné) fixe ce qui reste libre par image. Le regroupement par caméra
-est automatique : `track` note dans chaque fichier de paires l'image de référence d'où les points
-viennent, et toutes les images issues de la même référence forment une caméra. `--group NOM`
-(répété dans l'ordre des `--site`) permet de l'imposer.
+    cam2world joint --out internes.json --free-intr f,k1 --cross \
+        --pairs projetA/images/*_pairs.json --pairs projetB/images/*_pairs.json
 
-### Sortie par caméra avec fenêtre de validité
-Avec `--moves interval.txt` (CSV `aoi,yyyymmdd,hhmm` des instants où chaque caméra a bougé),
-`joint` écrit un `cam<AOI>_joint.json` par caméra : internes, position commune, et la liste de
-ses images avec angles, qualité et surtout `valid_from` / `valid_to`, l'intervalle pendant lequel
-cette pose est valable. La zone et la date sont lues dans le nom de l'image
-(`..._YYYY-MMDD_AOI_HHMMSS...`), l'intervalle est celui qui contient cette date. Bornes ouvertes
-(avant le premier mouvement, après le dernier) = `null`. `--out-dir` choisit le dossier.
+`--free-group Xc,Yc,Zc` impose en plus une position commune aux images d'une même caméra (une
+caméra qui ne fait que pivoter). `--cross` valide en apprenant les paramètres sur les autres
+sites puis en les testant sur chacun. `--site CAM COUCHE PAIRS [LAT LON]` désigne les images une
+par une. Pour réutiliser le résultat dans un projet : `calib --project projet/ --set f=...,k1=...`
+(la commande exacte est affichée).
 
-La sortie console donne les internes, une position par caméra (avec lat/lon), puis un tableau des
-angles par image en écart à la moyenne de sa caméra : c'est la mesure directe du micro-déplacement entre
-deux dates. `--verbose` ajoute le rapport point par point.
+Avec `--moves fichier.csv` (lignes `zone,aaaammjj,hhmm` des instants où chaque caméra a bougé),
+`joint` écrit par caméra la liste de ses poses avec leur intervalle de validité ; la zone et la
+date sont lues dans le nom des images (`..._AAAA-MMJJ_ZONE_HHMMSS...`).
 
-(lat lon optionnels par site = a priori de position). Sorties : `intrinsics.json` (internes
-partagés), un modèle complet par site (`cam1_joint.json`, ...), et avec `--cross` une validation
-croisée : internes appris sur les autres sites, pose seule ajustée sur le site testé — si
-l'erreur reste au niveau de l'ajustement joint, les internes généralisent. Pour un nouveau
-site ensuite : `calib --set f=...,k1=...` (la commande exacte est imprimée).
+## Sorties pour un SIG
 
-Figures : `joint_residus_site0.png`, ... (une par site, comme `calib`) et, si tous les sites
-partagent la même couche de référence, `joint_residus_groupe.png` : vue groupée sur la couche
-seule, une couleur par site, sans grille ni étiquettes, avec l'erreur médiane de chaque site en
-légende. `--fig autre.png` change le préfixe, `--fig ""` désactive.
-
-## Sorties pour QGIS
-Chaque modèle JSON contient `Xc`, `Yc` (mètres dans `crs_xy`, l'UTM local) **et** `lat`, `lon` en
-degrés WGS84. En prime, un GeoJSON WGS84 prêt à glisser dans QGIS est écrit à côté :
-`cam1.geojson` pour `calib`, `intrinsics_cameras.geojson` (toutes les caméras) pour `joint`. Il
-contient un point par caméra, avec focale, hauteur, cap, champ et distorsion en attributs, plus
-un polygone d'emprise au sol de chaque image. La commande `map` affiche aussi lat/lon.
-
-## Séquence d'images : micro-déplacements de la caméra
-Les paires pointées une fois sur une image de référence se transportent sur toutes les autres
-images de la même zone. La transformation image→image est estimée sur les zones fixes (rochers,
-côte) par points d'intérêt + RANSAC ; les points de la couche de référence ne changent jamais.
-
-    cam2world track --ref cam1_t0.jpg --ref-pairs cam1_pairs.json \
-        --cam cam1_t1.jpg cam1_t2.jpg cam1_t3.jpg --mode similarity --out-dir pairs/
-
-Écrit `cam1_t1_pairs.json`, ... (mêmes `layer_px`, points caméra et horizon transportés, plus la
-transformation utilisée en métadonnée). `--mode translation` si la caméra tremble sans tourner,
-`similarity` (défaut) pour translation + rotation + échelle, `affine`/`homography` pour de plus
-gros déplacements.
-
-Vérification / retouche à la main : ajouter `--edit --layer ref.tif`, ou rouvrir un fichier avec
-`pick`. Dans l'interface, touche `a` = **ajustement en bloc** : glisser translate tous les points
-d'un coup, flèches = 1 px (Maj = 10 px), `[` `]` = rotation ∓0,05° (Maj ×10), `-` `+` = échelle,
-`0` = annuler l'ajustement en cours. Les corrections s'appliquent aussi aux points d'horizon.
-Touche `r` (ou bouton « Recalibrer ») : réestime la pose sur les points actuels et met à jour la
-croix cyan « prédit » à droite — utile après avoir corrigé quelques points. Les paramètres
-internes ne bougent jamais. Au démarrage, la pose est déjà celle de l'image en cours, pas celle
-de la référence.
-Hors du mode ajustement, **glisser un point le déplace individuellement** (sur la vue caméra comme sur la
-vue de la couche) et le bouton « Tout supprimer » vide les paires et l'horizon.
-
-Calibration de chaque image : ajouter `--model cam1.json`. Les internes de ce modèle (f, cx, cy,
-k1..k3, p1, p2) sont **figés** — `track` ne réestime que la pose — et un modèle par image est écrit
-à côté des paires, plus `track_cameras.geojson` et un tableau de dérive (Δcap, Δtangage, Δroulis,
-Δposition) par rapport à la référence :
-
-    cam2world track --ref cam1_t0.jpg --ref-pairs cam1_pairs.json --cam frames/*.jpg \
-        --model cam1.json --out-dir runs/ --edit
-
-`--free` choisit ce qui bouge (défaut `Xc,Yc,Zc,yaw,pitch,roll`) ; pour un support rigide qui ne
-fait que tourner, `--free yaw,pitch,roll` est plus stable. Tout paramètre interne y est refusé.
-
-## Marée
-`--plane-z` (m) décale l'altitude du plan de référence dans le repère sol. Calibre sur des
-points fixes (quais) avec le z du datum, puis utilise `--plane-z <niveau d'eau>` pour projeter
-ce qui flotte. Rien à recalibrer.
+- `ortho/NOM.tif` : images projetées, GeoTIFF avec transparence.
+- `modele.json` et `images/NOM.json` : position de la caméra en mètres (`Xc`, `Yc`, repère
+  `crs_xy_epsg`) **et** en degrés (`lat`, `lon`), hauteur, angles, focale, distorsion.
+- `modele.geojson`, `images/track_cameras.geojson` : un point par caméra avec ses paramètres en
+  attributs, et le polygone de son champ au sol.
 
 ## En Python
+
     from cam2world import CameraModel, GeoLayer
-    m = CameraModel.load("cam1.json")
-    layer = GeoLayer("ref.tif", metric_crs=32632)          # metric_crs = crs_xy_epsg du modèle
-    P, ok = m.image_to_ground([[u, v]], z_plane=0.0)      # pixel -> mètres (X, Y, Z)
-    colrow = layer.ground_to_pixel(P[:, :2])                # -> pixel de la couche
-    uv, ok = m.project_xy(layer.pixel_to_ground([[c, r]]))  # couche -> pixel caméra
+    m = CameraModel.load("projet/modele.json")
+    layer = GeoLayer("projet/couche.tif", metric_crs=32631)    # metric_crs = crs_xy_epsg du modèle
+    P, ok = m.image_to_ground([[u, v]], z_plane=0.0)           # pixel -> mètres (X, Y, Z)
+    lat, lon = layer.ground_to_latlon(*P[0, :2])               # -> degrés
+    colrow = layer.ground_to_pixel(P[:, :2])                   # -> pixel de la couche
+    uv, ok = m.project_xy(layer.pixel_to_ground([[c, r]]))     # couche -> pixel de l'image
+
+## Limites
+
+- **Le monde est supposé plat.** Chaque pixel est projeté sur un plan horizontal. Ce qui dépasse
+  du plan (relief, bâtiments, arbres, mâts) est projeté trop loin, d'autant plus que la caméra
+  est basse. cam2world convient à ce qui se passe au sol ou à la surface de l'eau.
+- **La précision baisse avec la distance.** Près de l'horizon, un pixel couvre plusieurs mètres.
+- **Une caméra fixe.** Les petits mouvements sont suivis ; un changement de cadrage ou de zoom
+  demande un nouveau pointage, donc un nouveau projet.
+- **La précision absolue est celle de la couche de référence** et de vos points : une couche
+  mal calée donne des images projetées décalées d'autant.
+- Le téléchargement automatique ne couvre que la France ; ailleurs, fournissez `--layer`.
+
+## Compatibilité
+
+`--sat` (ancien nom de `--layer`), `SatImage` (ancien nom de `GeoLayer`) et les fichiers de
+points écrits avec les clés `sat_px` / `sat_image` restent acceptés. Le dépôt contient un
+exemple de données : `img.jpg` (une image de caméra) et `sat.tif` (une couche de référence).
